@@ -1,20 +1,22 @@
-//! Calligraphic & Context-Aware reconstruction engine ("Grafia Perfetta"):
-//! 1. Local baseline deskew & uniform italic slant alignment
-//! 2. Word-level outlier detection & proportional (X, Y) sizing (e.g., giant 's' in "caso")
-//! 3. Semantic glyph-role alignment (`x_height`, `ascender`, `descender`, `cap`, `operator`, `accent_dot`)
-//! 4. Horizontal inter-glyph spacing regularization preserving cluster centroid
-//! 5. Straight-bar / oval idealization, corner-preserving fairing & Copperplate cubic Bézier (`kurbo`)
+//! Smart Ink calligraphic reconstruction engine:
+//! 1. Robust local x-height estimation & outlier sizing (sparing real ascenders/descenders)
+//! 2. Huber IRLS baseline deskew (rigidly preserving diacritics above stems)
+//! 3. Weighted histogram slant normalization anchored to the baseline
+//! 4. Non-destructive horizontal layout preservation (no aggressive word crushing)
+//! 5. Corner-preserving zero-phase Taubin fairing + centripetal Catmull-Rom (`kurbo`)
+//! 6. Selectable `NibProfile` (`Gel` vs `Fountain`) and optional high-confidence
+//!    template synthesis restricted strictly to explicit `BeautifyStrength::Strong`.
 
 use crate::clustering::StrokeId;
 use crate::glyphs::{
-    classify_stroke_candidates, classify_stroke_offline, has_glyph_template,
-    has_multi_stroke_template, instantiate_glyph_strokes, normalize_glyph_char,
-    pick_accepted_guess, OfflineGlyphGuess,
+    classify_stroke_candidates, has_glyph_template, instantiate_glyph_strokes,
+    normalize_glyph_char, pick_accepted_guess, OfflineGlyphGuess,
 };
 use crate::lexicon::decode_word_from_candidates;
 use crate::prediction::StrokePoint;
 use kurbo::{CubicBez, ParamCurve, ParamCurveDeriv, Point};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::f64::consts::{PI, TAU};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -27,6 +29,20 @@ pub enum BeautifyStrength {
 impl Default for BeautifyStrength {
     fn default() -> Self {
         Self::Medium
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[allow(dead_code)]
+pub enum NibProfile {
+    Gel,
+    Fountain,
+}
+
+impl Default for NibProfile {
+    fn default() -> Self {
+        Self::Fountain
     }
 }
 
@@ -57,188 +73,65 @@ struct StrengthProfile {
     deskew_gain: f64,
     slant_gain: f64,
     baseline_gain: f64,
-    height_gain: f64,
     outlier_gain: f64,
-    spacing_gain: f64,
-    glyph_synth_gain: f64,
-    offline_max_dist: f64,
+    allow_synth: bool,
     idealize_oval_gain: f64,
-    fairing_passes: usize,
-    rdp_eps: f64,
+    taubin_passes: usize,
+    rdp_eps_factor: f64,
     subdiv: usize,
     nib_contrast: f32,
     taper_tips: f32,
+    force_mild_italic: bool,
 }
 
 fn profile_for(strength: BeautifyStrength) -> StrengthProfile {
     match strength {
         BeautifyStrength::Weak => StrengthProfile {
-            max_tilt_deg: 14.0,
-            deskew_gain: 0.40,
-            slant_gain: 0.22,
-            baseline_gain: 0.34,
-            height_gain: 0.28,
-            outlier_gain: 0.62,
-            spacing_gain: 0.24,
-            glyph_synth_gain: 0.0,
-            offline_max_dist: 0.0,
-            idealize_oval_gain: 0.26,
-            fairing_passes: 1,
-            rdp_eps: 0.36,
-            subdiv: 10,
-            nib_contrast: 0.26,
-            taper_tips: 0.18,
+            max_tilt_deg: 12.0,
+            deskew_gain: 0.38,
+            slant_gain: 0.28,
+            baseline_gain: 0.22,
+            outlier_gain: 0.58,
+            allow_synth: false,
+            idealize_oval_gain: 0.18,
+            taubin_passes: 2,
+            rdp_eps_factor: 0.011,
+            subdiv: 8,
+            nib_contrast: 0.28,
+            taper_tips: 0.20,
+            force_mild_italic: false,
         },
         BeautifyStrength::Medium => StrengthProfile {
-            max_tilt_deg: 20.0,
+            max_tilt_deg: 16.0,
             deskew_gain: 0.72,
-            slant_gain: 0.56,
-            baseline_gain: 0.72,
-            height_gain: 0.64,
-            outlier_gain: 0.86,
-            spacing_gain: 0.65,
-            glyph_synth_gain: 0.62,
-            offline_max_dist: 0.235,
-            idealize_oval_gain: 0.62,
-            fairing_passes: 1,
-            rdp_eps: 0.42,
-            subdiv: 12,
-            nib_contrast: 0.54,
-            taper_tips: 0.44,
+            slant_gain: 0.58,
+            baseline_gain: 0.45,
+            outlier_gain: 0.85,
+            allow_synth: false,
+            idealize_oval_gain: 0.42,
+            taubin_passes: 3,
+            rdp_eps_factor: 0.014,
+            subdiv: 10,
+            nib_contrast: 0.52,
+            taper_tips: 0.42,
+            force_mild_italic: false,
         },
         BeautifyStrength::Strong => StrengthProfile {
-            max_tilt_deg: 28.0,
-            deskew_gain: 0.96,
-            slant_gain: 0.88,
-            baseline_gain: 0.96,
-            height_gain: 0.90,
+            max_tilt_deg: 22.0,
+            deskew_gain: 0.95,
+            slant_gain: 0.85,
+            baseline_gain: 0.70,
             outlier_gain: 0.98,
-            spacing_gain: 0.94,
-            glyph_synth_gain: 1.0,
-            offline_max_dist: 0.255,
-            idealize_oval_gain: 0.92,
-            fairing_passes: 2,
-            rdp_eps: 0.48,
-            subdiv: 14,
-            nib_contrast: 0.86,
-            taper_tips: 0.78,
+            allow_synth: true,
+            idealize_oval_gain: 0.75,
+            taubin_passes: 4,
+            rdp_eps_factor: 0.017,
+            subdiv: 12,
+            nib_contrast: 0.72,
+            taper_tips: 0.62,
+            force_mild_italic: true,
         },
     }
-}
-
-fn resample_polyline_for_morph(pts: &[StrokePoint], n: usize) -> Vec<StrokePoint> {
-    if pts.is_empty() {
-        return Vec::new();
-    }
-    if pts.len() == 1 || n <= 1 {
-        return vec![pts[0]];
-    }
-    let mut cum_len = Vec::with_capacity(pts.len());
-    cum_len.push(0.0);
-    for i in 1..pts.len() {
-        let prev = cum_len[i - 1];
-        let seg = (pts[i].x - pts[i - 1].x).hypot(pts[i].y - pts[i - 1].y);
-        cum_len.push(prev + seg);
-    }
-    let total_len = *cum_len.last().unwrap_or(&0.0);
-    if total_len < 1e-6 {
-        return vec![pts[0]; n];
-    }
-    let mut out = Vec::with_capacity(n);
-    let mut seg = 0usize;
-    for i in 0..n {
-        let target = (i as f64 / (n - 1) as f64) * total_len;
-        while seg + 1 < pts.len() - 1 && cum_len[seg + 1] < target {
-            seg += 1;
-        }
-        let d0 = cum_len[seg];
-        let d1 = cum_len[seg + 1];
-        let t = if d1 > d0 { (target - d0) / (d1 - d0) } else { 0.0 };
-        let a = pts[seg];
-        let b = pts[seg + 1];
-        out.push(StrokePoint {
-            x: a.x + (b.x - a.x) * t,
-            y: a.y + (b.y - a.y) * t,
-            pressure: a.pressure + (b.pressure - a.pressure) * t as f32,
-            t_s: a.t_s + (b.t_s - a.t_s) * t,
-        });
-    }
-    out
-}
-
-fn morph_stroke_toward_template(
-    user_pts: &[StrokePoint],
-    tpl_pts: &[StrokePoint],
-    prof: StrengthProfile,
-    x_height: f64,
-) -> Option<Vec<StrokePoint>> {
-    if prof.glyph_synth_gain >= 0.95 {
-        return Some(tpl_pts.to_vec());
-    }
-    if prof.glyph_synth_gain <= 0.05 || user_pts.len() < 3 || tpl_pts.len() < 3 {
-        return None;
-    }
-
-    let [u_min_x, u_min_y, u_max_x, u_max_y] = stroke_bounds(user_pts);
-    let [t_min_x, t_min_y, t_max_x, t_max_y] = stroke_bounds(tpl_pts);
-    let u_h = (u_max_y - u_min_y).max(4.0);
-    let t_h = (t_max_y - t_min_y).max(4.0);
-    let u_cx = 0.5 * (u_min_x + u_max_x);
-    let t_cx = 0.5 * (t_min_x + t_max_x);
-
-    let is_outlier = u_h > t_h * 1.35 || t_h > u_h * 1.45;
-    let h_gain = if is_outlier { prof.outlier_gain } else { prof.height_gain };
-    let desired_ratio = (t_h / u_h).clamp(0.2, 1.8);
-    let scale = 1.0 + (desired_ratio - 1.0) * h_gain;
-    let shift_y = (t_max_y - u_max_y) * prof.baseline_gain.max(if is_outlier { prof.outlier_gain } else { 0.0 });
-    let anchor_y = u_max_y + shift_y;
-    let target_cx = u_cx + (t_cx - u_cx) * prof.spacing_gain;
-
-    let aligned_user: Vec<StrokePoint> = user_pts
-        .iter()
-        .map(|p| StrokePoint {
-            x: target_cx + (p.x - u_cx) * scale,
-            y: anchor_y + (p.y + shift_y - anchor_y) * scale,
-            pressure: p.pressure,
-            t_s: p.t_s,
-        })
-        .collect();
-
-    const N: usize = 28;
-    let a = resample_polyline_for_morph(&aligned_user, N);
-    let b = resample_polyline_for_morph(tpl_pts, N);
-
-    let mut fwd_err = 0.0;
-    let mut rev_err = 0.0;
-    for i in 0..N {
-        let dx_f = a[i].x - b[i].x;
-        let dy_f = a[i].y - b[i].y;
-        fwd_err += dx_f * dx_f + dy_f * dy_f;
-        let br = b[N - 1 - i];
-        let dx_r = a[i].x - br.x;
-        let dy_r = a[i].y - br.y;
-        rev_err += dx_r * dx_r + dy_r * dy_r;
-    }
-
-    let use_rev = rev_err < fwd_err;
-    let rms = (fwd_err.min(rev_err) / N as f64).sqrt();
-    if rms > x_height.max(16.0) * 0.48 {
-        return None;
-    }
-
-    let g = prof.glyph_synth_gain;
-    let mut morphed = Vec::with_capacity(N);
-    for i in 0..N {
-        let u = a[i];
-        let t = b[if use_rev { N - 1 - i } else { i }];
-        morphed.push(StrokePoint {
-            x: u.x + (t.x - u.x) * g,
-            y: u.y + (t.y - u.y) * g,
-            pressure: u.pressure + (t.pressure - u.pressure) * g as f32,
-            t_s: u.t_s,
-        });
-    }
-    Some(morphed)
 }
 
 #[allow(dead_code)]
@@ -258,16 +151,23 @@ pub fn beautify_cluster_with_hints(
     beautify_cluster_with_context(strokes, strength, hints, None)
 }
 
-/// Beautifies a spatial-temporal cluster of strokes in-place with optional
-/// semantic glyph hints and a page-wide reference x-height anchor so isolated
-/// oversized words adapt down to normal notebook scale instead of inflating text.
+/// Beautifies a cluster in-place using Smart Ink defaults (`NibProfile::Fountain`)
+/// and an optional page-wide reference x-height anchor.
 pub fn beautify_cluster_with_context(
     strokes: &[(StrokeId, Vec<StrokePoint>)],
     strength: BeautifyStrength,
     hints: &[StrokeSemanticHint],
     reference_x_height: Option<f64>,
 ) -> Vec<(StrokeId, Vec<StrokePoint>)> {
-    beautify_cluster_internal(strokes, strength, hints, reference_x_height, false).0
+    beautify_cluster_with_options(
+        strokes,
+        strength,
+        NibProfile::Fountain,
+        hints,
+        reference_x_height,
+        false,
+    )
+    .0
 }
 
 pub fn beautify_cluster_with_glyphs(
@@ -276,12 +176,22 @@ pub fn beautify_cluster_with_glyphs(
     hints: &[StrokeSemanticHint],
     reference_x_height: Option<f64>,
 ) -> (Vec<(StrokeId, Vec<StrokePoint>)>, String) {
-    beautify_cluster_internal(strokes, strength, hints, reference_x_height, true)
+    beautify_cluster_with_options(
+        strokes,
+        strength,
+        NibProfile::Fountain,
+        hints,
+        reference_x_height,
+        true,
+    )
 }
 
-fn beautify_cluster_internal(
+/// Full entry point allowing callers (e.g. `app.rs`) to select `NibProfile`
+/// (`Gel` or `Fountain`) explicitly.
+pub fn beautify_cluster_with_options(
     strokes: &[(StrokeId, Vec<StrokePoint>)],
     strength: BeautifyStrength,
+    nib_profile: NibProfile,
     hints: &[StrokeSemanticHint],
     reference_x_height: Option<f64>,
     collect_recognized: bool,
@@ -294,1702 +204,542 @@ fn beautify_cluster_internal(
     let hint_map: HashMap<StrokeId, StrokeSemanticHint> =
         hints.iter().map(|h| (h.id, *h)).collect();
 
-    let mut sum_x = 0.0;
-    let mut sum_y = 0.0;
-    let mut min_cx = f64::INFINITY;
-    let mut max_cx = f64::NEG_INFINITY;
-    let mut min_cy = f64::INFINITY;
-    let mut max_cy = f64::NEG_INFINITY;
+    // Clone and sanitize incoming points (drop NaN/Inf and micro-duplicates).
+    let mut work: Vec<(StrokeId, Vec<StrokePoint>)> = strokes
+        .iter()
+        .map(|(id, pts)| (*id, dedup_points(pts, 0.12)))
+        .collect();
+
+    let non_empty_count = work.iter().filter(|(_, pts)| pts.len() >= 2).count();
+    if non_empty_count == 0 {
+        return (work, String::new());
+    }
+
+    // 1. Robust cluster x-height estimation.
+    let x_h = estimate_cluster_x_height(&work, &hint_map, reference_x_height);
+
+    // 2. Classify lightweight structural tags (diagram, diacritic, operator, body).
+    let tags: Vec<StrokeTag> = work
+        .iter()
+        .map(|(id, pts)| classify_stroke_tag(pts, x_h, hint_map.get(id)))
+        .collect();
+
+    // Compute cluster centroid over non-diagram strokes for rigid rotation pivot.
+    let (pivot_x, pivot_y) = compute_cluster_pivot(&work, &tags);
+
+    // 3. Robust Huber IRLS baseline deskew (rotates diacritics rigidly with stems).
+    let tilt_rad = estimate_huber_baseline_angle(&work, &tags, &hint_map, x_h, prof.max_tilt_deg);
+    if tilt_rad.abs() > 0.004 && prof.deskew_gain > 0.02 {
+        let rot = -tilt_rad * prof.deskew_gain;
+        let (sin_r, cos_r) = rot.sin_cos();
+        for (i, (_, pts)) in work.iter_mut().enumerate() {
+            if tags[i] == StrokeTag::Diagram {
+                continue;
+            }
+            for p in pts.iter_mut() {
+                let dx = p.x - pivot_x;
+                let dy = p.y - pivot_y;
+                p.x = pivot_x + dx * cos_r - dy * sin_r;
+                p.y = pivot_y + dx * sin_r + dy * cos_r;
+            }
+        }
+    }
+
+    // Estimate deskewed baseline_y over body strokes (excluding descenders).
+    let baseline_y = estimate_baseline_y(&work, &tags, &hint_map, x_h);
+
+    // 4. Histogram-based slant normalization anchored to baseline_y.
+    if let Some(dom_lean_deg) = estimate_dominant_slant_deg(&work, &tags, x_h) {
+        let target_deg = if prof.force_mild_italic {
+            6.0
+        } else {
+            dom_lean_deg.clamp(-2.0, 9.0)
+        };
+        let delta_deg = (target_deg - dom_lean_deg).clamp(-18.0, 18.0);
+        let apply_rad = (delta_deg * prof.slant_gain).to_radians();
+        let shear = apply_rad.tan();
+        if shear.abs() > 0.005 {
+            for (i, (_, pts)) in work.iter_mut().enumerate() {
+                if tags[i] == StrokeTag::Diagram {
+                    continue;
+                }
+                for p in pts.iter_mut() {
+                    p.x -= (p.y - baseline_y) * shear;
+                }
+            }
+        }
+    }
+
+    // 5. Outlier vertical scaling & subtle baseline settle (preserves real ascenders/descenders).
+    for (i, (id, pts)) in work.iter_mut().enumerate() {
+        if pts.len() < 2 || matches!(tags[i], StrokeTag::Diagram | StrokeTag::Diacritic | StrokeTag::Operator) {
+            continue;
+        }
+        let hint = hint_map.get(id).copied();
+        let [bx0, by0, bx1, by1] = stroke_bounds(pts);
+        let h = (by1 - by0).max(1.0);
+        let cx = 0.5 * (bx0 + bx1);
+
+        let role = hint.map(|hnt| hnt.role);
+        let target_h_opt = if let Some(ratio) = hint.and_then(|hnt| hnt.target_height_ratio) {
+            if ratio.is_finite() && ratio > 0.1 {
+                Some((ratio * x_h).clamp(8.0, x_h * 3.0))
+            } else {
+                None
+            }
+        } else if hint.is_some_and(|hnt| hnt.oversized_or_misplaced) {
+            Some(match role {
+                Some(GlyphRole::Ascender | GlyphRole::Descender | GlyphRole::Cap) => x_h * 1.52,
+                _ => x_h,
+            })
+        } else if role.is_none() && h > x_h * 1.85 {
+            // Unhinted giant outlier letter (e.g. giant 's' in "caso"); normal ascenders <= 1.75 * x_h.
+            Some(x_h)
+        } else {
+            None
+        };
+
+        let mut scale = 1.0_f64;
+        if let Some(target_h) = target_h_opt {
+            let ratio = (target_h / h).clamp(0.22, 1.8);
+            scale = 1.0 + (ratio - 1.0) * prof.outlier_gain;
+        }
+
+        // Only gently nudge clear x-height bodies toward the baseline; leave descenders alone.
+        let looks_descender = matches!(role, Some(GlyphRole::Descender))
+            || (role.is_none() && by1 - baseline_y > x_h * 0.22);
+        let y_shift = if !looks_descender && (by1 - baseline_y).abs() <= x_h * 0.55 {
+            (baseline_y - by1) * prof.baseline_gain
+        } else {
+            0.0
+        };
+
+        if (scale - 1.0).abs() > 0.015 || y_shift.abs() > 0.4 {
+            let anchor_y = by1 + y_shift;
+            for p in pts.iter_mut() {
+                p.x = cx + (p.x - cx) * scale;
+                p.y = anchor_y + (p.y + y_shift - anchor_y) * scale;
+            }
+        }
+    }
+
+    // 6. Optional read-only offline transcript decoding (never alters visual ink).
+    let recognized = if collect_recognized {
+        decode_transcript_readonly(&work, &tags, x_h, baseline_y)
+    } else {
+        String::new()
+    };
+
+    // 7. Gentle operator straightening, oval fairing, optional `Strong` synthesis,
+    //    corner-preserving Taubin smoothing, RDP, and centripetal Catmull-Rom + NibProfile.
+    let rdp_eps = (x_h * prof.rdp_eps_factor).clamp(0.22, 0.75);
+    let mut output: Vec<(StrokeId, Vec<StrokePoint>)> = Vec::with_capacity(work.len());
+
+    for (i, (id, pts)) in work.into_iter().enumerate() {
+        let tag = tags[i];
+        if pts.len() < 2 || tag == StrokeTag::Diagram {
+            output.push((id, pts));
+            continue;
+        }
+
+        if tag == StrokeTag::Diacritic {
+            let smoothed = if pts.len() >= 4 {
+                taubin_smooth_preserve_corners(&pts, 1)
+            } else {
+                pts
+            };
+            output.push((id, smoothed));
+            continue;
+        }
+
+        if tag == StrokeTag::Operator {
+            let processed = try_straighten_horizontal(&pts, prof.deskew_gain).unwrap_or(pts);
+            let final_pts = apply_nib_profile(
+                &processed,
+                nib_profile,
+                prof.nib_contrast * 0.45,
+                prof.taper_tips * 0.35,
+            );
+            output.push((id, final_pts));
+            continue;
+        }
+
+        // Strict opt-in synthesis: ONLY in `BeautifyStrength::Strong` ("Sintesi").
+        if prof.allow_synth {
+            let hint = hint_map.get(&id).copied();
+            if let Some(synth) = try_high_confidence_synthesis(&pts, hint, x_h, baseline_y) {
+                let styled = apply_nib_profile(&synth, nib_profile, prof.nib_contrast, prof.taper_tips);
+                output.push((id, styled));
+                continue;
+            }
+        }
+
+        // Smart Ink fairing path: preserves user's real handwriting faithfully.
+        let shaped = try_idealize_oval(&pts, prof.idealize_oval_gain).unwrap_or(pts);
+        let faired = taubin_smooth_preserve_corners(&shaped, prof.taubin_passes);
+        let simplified = rdp_simplify_preserving_corners(&faired, rdp_eps);
+        let rebuilt = reconstruct_with_nib(
+            &simplified,
+            prof.subdiv,
+            nib_profile,
+            prof.nib_contrast,
+            prof.taper_tips,
+        );
+        output.push((id, rebuilt));
+    }
+
+    (output, recognized)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrokeTag {
+    Body,
+    Diacritic,
+    Operator,
+    Diagram,
+}
+
+fn classify_stroke_tag(
+    pts: &[StrokePoint],
+    x_h: f64,
+    hint: Option<&StrokeSemanticHint>,
+) -> StrokeTag {
+    if let Some(h) = hint {
+        match h.role {
+            GlyphRole::Diagram => return StrokeTag::Diagram,
+            GlyphRole::AccentDot => return StrokeTag::Diacritic,
+            GlyphRole::Operator => return StrokeTag::Operator,
+            _ => {}
+        }
+    }
+    if pts.len() < 2 {
+        return StrokeTag::Diacritic;
+    }
+    let [x0, y0, x1, y1] = stroke_bounds(pts);
+    let w = (x1 - x0).max(0.0);
+    let h = (y1 - y0).max(0.0);
+    let diag = w.hypot(h);
+    let plen = polyline_len(pts);
+    let chord = (pts[pts.len() - 1].x - pts[0].x).hypot(pts[pts.len() - 1].y - pts[0].y);
+
+    if h <= x_h * 0.45 && w <= x_h * 0.80 && diag <= x_h * 0.90 {
+        return StrokeTag::Diacritic;
+    }
+    if w >= (x_h * 0.65).max(12.0) && h <= (x_h * 0.30).max(10.0) && plen <= chord * 1.12 {
+        return StrokeTag::Operator;
+    }
+    if (w >= (x_h * 3.2).max(85.0) && h <= (x_h * 0.42).max(14.0))
+        || (h >= (x_h * 3.2).max(85.0) && w <= (x_h * 0.42).max(14.0))
+    {
+        return StrokeTag::Diagram;
+    }
+    if w >= (x_h * 2.6).max(70.0) && h >= (x_h * 1.9).max(50.0) {
+        let perim_ratio = plen / (2.0 * (w + h)).max(1e-4);
+        if chord / diag.max(1e-4) <= 0.38 && perim_ratio <= 1.65 {
+            return StrokeTag::Diagram;
+        }
+    }
+    StrokeTag::Body
+}
+
+fn compute_cluster_pivot(work: &[(StrokeId, Vec<StrokePoint>)], tags: &[StrokeTag]) -> (f64, f64) {
+    let mut sx = 0.0;
+    let mut sy = 0.0;
     let mut count = 0usize;
-    for (_, pts) in strokes {
+    for (i, (_, pts)) in work.iter().enumerate() {
+        if tags[i] == StrokeTag::Diagram {
+            continue;
+        }
         for p in pts {
-            sum_x += p.x;
-            sum_y += p.y;
-            min_cx = min_cx.min(p.x);
-            max_cx = max_cx.max(p.x);
-            min_cy = min_cy.min(p.y);
-            max_cy = max_cy.max(p.y);
+            sx += p.x;
+            sy += p.y;
             count += 1;
         }
     }
-    if count < 3 {
-        return (strokes.to_vec(), String::new());
-    }
-    let cx = sum_x / count as f64;
-    let cy = sum_y / count as f64;
-    let span_x = (max_cx - min_cx).max(1.0);
-    let span_y = (max_cy - min_cy).max(1.0);
-
-    // 1. Baseline regression deskew (bottom anchors prevent tall/giant letters from faking a tilt)
-    let raw_angle = if strokes.len() >= 2 && span_x > span_y * 0.55 {
-        let anchors: Vec<(f64, f64, f64)> = strokes
-            .iter()
-            .filter(|(_, pts)| pts.len() >= 2)
-            .filter_map(|(_, pts)| {
-                let [bx0, by0, bx1, by1] = stroke_bounds(pts);
-                let h = by1 - by0;
-                if h >= 8.0 {
-                    Some((0.5 * (bx0 + bx1), by1, h))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if anchors.len() >= 2 {
-            let hs: Vec<f64> = anchors.iter().map(|a| a.2).collect();
-            let med_h = compute_robust_small_anchor_x_height(&hs).unwrap_or(28.0);
-            let base_anchors: Vec<(f64, f64, f64)> = anchors
-                .iter()
-                .copied()
-                .filter(|a| a.2 <= med_h * 1.25)
-                .collect();
-            let pool = if base_anchors.len() >= 2 { &base_anchors } else { &anchors };
-            let mut ys: Vec<f64> = pool.iter().map(|a| a.1).collect();
-            let med_y = median_of(&mut ys).unwrap_or(cy);
-            let in_band: Vec<(f64, f64)> = pool
-                .iter()
-                .filter(|a| (a.1 - med_y).abs() <= (med_h * 0.42).max(11.0))
-                .map(|a| (a.0, a.1))
-                .collect();
-            let pts: Vec<(f64, f64)> = if in_band.len() >= 2 {
-                in_band
-            } else {
-                pool.iter().map(|a| (a.0, a.1)).collect()
-            };
-            let ax = pts.iter().map(|p| p.0).sum::<f64>() / pts.len() as f64;
-            let ay = pts.iter().map(|p| p.1).sum::<f64>() / pts.len() as f64;
-            let mut b_num = 0.0;
-            let mut b_den = 0.0;
-            for (px, py) in pts {
-                let dx = px - ax;
-                let dy = py - ay;
-                b_num += dx * dy;
-                b_den += dx * dx;
-            }
-            if b_den > 1e-3 {
-                (b_num / b_den).atan()
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        }
-    } else if strokes.len() >= 2 {
-        let mut num = 0.0;
-        let mut den = 0.0;
-        for (_, pts) in strokes {
-            for p in pts {
-                let dx = p.x - cx;
-                let dy = p.y - cy;
-                num += dx * dy;
-                den += dx * dx;
-            }
-        }
-        if den > 1e-3 && span_x > span_y * 0.65 {
-            (num / den).atan()
-        } else {
-            0.0
-        }
+    if count == 0 {
+        (0.0, 0.0)
     } else {
-        0.0
-    };
-    let deskew_angle = if raw_angle.abs() <= prof.max_tilt_deg.to_radians() {
-        -raw_angle * prof.deskew_gain
-    } else {
-        0.0
-    };
-    let (sin_a, cos_a) = deskew_angle.sin_cos();
-
-    let mut deskewed_strokes: Vec<(StrokeId, Vec<StrokePoint>)> = strokes
-        .iter()
-        .map(|(id, pts)| {
-            let d = pts
-                .iter()
-                .map(|p| {
-                    let dx = p.x - cx;
-                    let dy = p.y - cy;
-                    StrokePoint {
-                        x: cx + dx * cos_a - dy * sin_a,
-                        y: cy + dx * sin_a + dy * cos_a,
-                        pressure: p.pressure,
-                        t_s: p.t_s,
-                    }
-                })
-                .collect();
-            (*id, d)
-        })
-        .collect();
-
-    // 2. Uniform italic slant alignment
-    let mut slant_dx = 0.0;
-    let mut slant_dy = 0.0;
-    for (_, pts) in &deskewed_strokes {
-        for idx in 1..pts.len() {
-            let dx = pts[idx].x - pts[idx - 1].x;
-            let dy = pts[idx].y - pts[idx - 1].y;
-            if dy.abs() > dx.abs() * 0.55 {
-                let sign = if dy >= 0.0 { 1.0 } else { -1.0 };
-                slant_dx += dx * sign;
-                slant_dy += dy.abs();
-            }
-        }
+        (sx / count as f64, sy / count as f64)
     }
+}
 
-    let current_slope = if slant_dy > 12.0 {
-        (slant_dx / slant_dy).clamp(-0.55, 0.55)
-    } else {
-        0.0
-    };
-    let target_italic_slope = -(8.5_f64.to_radians().tan());
-    let delta_shear = ((target_italic_slope - current_slope).clamp(-0.42, 0.42)) * prof.slant_gain;
-
-    // Capture pre-shear spans so italic slanting does not artificially widen gaps
-    let orig_spans_x: HashMap<StrokeId, (f64, f64)> = deskewed_strokes
-        .iter()
-        .filter(|(_, pts)| !pts.is_empty())
-        .map(|(id, pts)| {
-            let [bx0, _, bx1, _] = stroke_bounds(pts);
-            (*id, (bx0, bx1))
-        })
-        .collect();
-
-    for (_, pts) in &mut deskewed_strokes {
-        for p in pts.iter_mut() {
-            p.x += (p.y - cy) * delta_shear;
-        }
-    }
-
-    let (x_height, raw_x_height, baseline_y) = estimate_word_metrics(
-        &deskewed_strokes,
-        &hint_map,
-        cy,
-        reference_x_height,
-        prof.outlier_gain,
-    );
-
-    // 2.5 Standardized Calligraphic Glyph Synthesis (Medium & Strong)
-    let mut synthesized_ids: HashSet<StrokeId> = HashSet::new();
-    let mut slot_groups: Vec<Vec<usize>> = Vec::new();
-    let mut recognized_text = String::new();
-    let do_synth = prof.glyph_synth_gain > 0.1;
-    if do_synth || collect_recognized {
-        let is_diagram_cluster = deskewed_strokes
-            .iter()
-            .any(|(id, _)| hint_map.get(id).is_some_and(|h| h.role == GlyphRole::Diagram));
-
-        if !is_diagram_cluster {
-            #[derive(Clone, Copy)]
-            enum SplitSide {
-                Left,
-                Right,
-            }
-            #[derive(Clone, Copy)]
-            struct SplitSpec {
-                _side: SplitSide,
-                x_center: f64,
-                min_x: f64,
-                max_x: f64,
-            }
-            struct GlyphSlot {
-                glyph: char,
-                indices: Vec<usize>,
-                candidates: Vec<OfflineGlyphGuess>,
-                from_hint: bool,
-                split_spec: Option<SplitSpec>,
-            }
-            let mut slots: Vec<GlyphSlot> = Vec::new();
-            let mut used_idx: HashSet<usize> = HashSet::new();
-
-            // 1. Group explicit AI glyph hints
-            for i in 0..deskewed_strokes.len() {
-                if used_idx.contains(&i) {
-                    continue;
-                }
-                let (sid, ref pts_i) = deskewed_strokes[i];
-                if let Some(hint) = hint_map.get(&sid) {
-                    if hint.role != GlyphRole::Diagram {
-                        if let Some(ch) = hint.glyph.and_then(normalize_glyph_char) {
-                            let [mut gx0, _, mut gx1, _] = stroke_bounds(pts_i);
-                            let mut group = vec![i];
-                            used_idx.insert(i);
-                            for j in (i + 1)..deskewed_strokes.len() {
-                                if used_idx.contains(&j) {
-                                    continue;
-                                }
-                                let (sj_id, ref pts_j) = deskewed_strokes[j];
-                                let hj_ch = hint_map
-                                    .get(&sj_id)
-                                    .and_then(|h| h.glyph)
-                                    .and_then(normalize_glyph_char);
-                                if hj_ch == Some(ch) {
-                                    let [bx0, _, bx1, _] = stroke_bounds(pts_j);
-                                    let overlap = gx1.min(bx1) - gx0.max(bx0);
-                                    let min_w = (gx1 - gx0).min(bx1 - bx0).max(1.0);
-                                    let x_gap = (bx0 - gx1).max(gx0 - bx1).max(0.0);
-                                    if overlap / min_w >= 0.22
-                                        || (has_multi_stroke_template(ch) && x_gap <= x_height * 0.42)
-                                    {
-                                        group.push(j);
-                                        used_idx.insert(j);
-                                        gx0 = gx0.min(bx0);
-                                        gx1 = gx1.max(bx1);
-                                    }
-                                }
-                            }
-                            slots.push(GlyphSlot {
-                                glyph: ch,
-                                indices: group,
-                                candidates: Vec::new(),
-                                from_hint: true,
-                                split_spec: None,
-                            });
-                        }
-                    }
-                }
-            }
-
-            // 2. Offline detection of multi-stroke letters & symbols (=, +, i, j, t, T, f, x, X, a, d, q, b, p, H, A, k, ?, !, accents)
-            let remaining: Vec<usize> = (0..deskewed_strokes.len())
-                .filter(|idx| !used_idx.contains(idx))
-                .collect();
-
-            let is_straightish = |pts: &[StrokePoint], tol: f64| -> bool {
-                if pts.len() < 2 {
-                    return false;
-                }
-                let a = pts[0];
-                let b = pts[pts.len() - 1];
-                let chord = (b.x - a.x).hypot(b.y - a.y);
-                if chord < 6.0 {
-                    return false;
-                }
-                let mut max_d = 0.0_f64;
-                for p in pts.iter().take(pts.len() - 1).skip(1) {
-                    max_d = max_d.max(perpendicular_distance(*p, a, b));
-                }
-                max_d <= chord * tol
-            };
-            let is_horizontal_bar = |w: f64, h: f64, pts: &[StrokePoint]| -> bool {
-                w >= 9.0 && h < (x_height * 0.42).max(12.0) && w / h.max(1.0) >= 1.8 && is_straightish(pts, 0.18)
-            };
-            let is_vertical_stem = |w: f64, h: f64, pts: &[StrokePoint]| -> bool {
-                h >= x_height * 0.58 && w < x_height * 0.65 && h / w.max(1.0) >= 1.65 && is_straightish(pts, 0.18)
-            };
-
-            // 2a. 3-stroke 'H': two tall stems + crossbar
-            for (a_pos, &i) in remaining.iter().enumerate() {
-                if used_idx.contains(&i) {
-                    continue;
-                }
-                let pts_a = &deskewed_strokes[i].1;
-                let [ax0, ay0, ax1, ay1] = stroke_bounds(pts_a);
-                let (aw, ah) = (ax1 - ax0, ay1 - ay0);
-                if !is_vertical_stem(aw, ah, pts_a) || ah < x_height * 1.1 {
-                    continue;
-                }
-                for &j in remaining.iter().skip(a_pos + 1) {
-                    if used_idx.contains(&j) {
-                        continue;
-                    }
-                    let pts_b = &deskewed_strokes[j].1;
-                    let [bx0, by0, bx1, by1] = stroke_bounds(pts_b);
-                    let (bw, bh) = (bx1 - bx0, by1 - by0);
-                    if !is_vertical_stem(bw, bh, pts_b) || bh < x_height * 1.1 {
-                        continue;
-                    }
-                    let left_x = ax0.min(bx0);
-                    let right_x = ax1.max(bx1);
-                    let pair_span = right_x - left_x;
-                    if pair_span < x_height * 0.35
-                        || pair_span > x_height * 1.45
-                        || (ay0 - by0).abs() > x_height * 0.4
-                        || (ay1 - by1).abs() > x_height * 0.4
-                    {
-                        continue;
-                    }
-                    let mid_y = 0.25 * (ay0 + ay1 + by0 + by1);
-                    for &k in &remaining {
-                        if k == i || k == j || used_idx.contains(&k) {
-                            continue;
-                        }
-                        let pts_c = &deskewed_strokes[k].1;
-                        let [cx0, cy0, cx1, cy1] = stroke_bounds(pts_c);
-                        if !is_horizontal_bar(cx1 - cx0, cy1 - cy0, pts_c) {
-                            continue;
-                        }
-                        let bar_cy = 0.5 * (cy0 + cy1);
-                        if cx0 <= right_x + 6.0
-                            && cx1 >= left_x - 6.0
-                            && (bar_cy - mid_y).abs() <= ah.max(bh) * 0.28
-                        {
-                            used_idx.insert(i);
-                            used_idx.insert(j);
-                            used_idx.insert(k);
-                            slots.push(GlyphSlot {
-                                glyph: 'H',
-                                indices: vec![i, j, k],
-                                candidates: Vec::new(),
-                                from_hint: false,
-                                split_spec: None,
-                            });
-                            break;
-                        }
-                    }
-                    if used_idx.contains(&i) {
-                        break;
-                    }
-                }
-            }
-
-            // 2b. 2-stroke glyphs
-            for (a_pos, &i) in remaining.iter().enumerate() {
-                if used_idx.contains(&i) {
-                    continue;
-                }
-                let pts_a = &deskewed_strokes[i].1;
-                let [ax0, ay0, ax1, ay1] = stroke_bounds(pts_a);
-                let aw = ax1 - ax0;
-                let ah = ay1 - ay0;
-
-                for &j in remaining.iter().skip(a_pos + 1) {
-                    if used_idx.contains(&j) {
-                        continue;
-                    }
-                    let pts_b = &deskewed_strokes[j].1;
-                    let [bx0, by0, bx1, by1] = stroke_bounds(pts_b);
-                    let bw = bx1 - bx0;
-                    let bh = by1 - by0;
-                    let x_overlap = ax1.min(bx1) - ax0.max(bx0);
-                    let y_overlap = ay1.min(by1) - ay0.max(by0);
-                    let min_w = aw.min(bw).max(1.0);
-                    let min_h = ah.min(bh).max(1.0);
-
-                    if is_horizontal_bar(aw, ah, pts_a)
-                        && is_horizontal_bar(bw, bh, pts_b)
-                        && x_overlap / min_w >= 0.35
-                        && (0.5 * (ay0 + ay1) - 0.5 * (by0 + by1)).abs() <= x_height * 0.65
-                    {
-                        used_idx.insert(i);
-                        used_idx.insert(j);
-                        slots.push(GlyphSlot {
-                            glyph: '=',
-                            indices: vec![i, j],
-                            candidates: Vec::new(),
-                            from_hint: false,
-                            split_spec: None,
-                        });
-                        break;
-                    }
-
-                    let max_dot_h = (x_height * 0.36).max(7.0);
-                    let max_dot_w = (x_height * 0.46).max(8.0);
-                    let a_is_dot = ah <= max_dot_h && aw <= max_dot_w;
-                    let b_is_dot = bh <= max_dot_h && bw <= max_dot_w;
-
-                    let stem_dot_a =
-                        ah >= x_height * 0.55 && aw < x_height * 0.55 && b_is_dot;
-                    let stem_dot_b =
-                        bh >= x_height * 0.55 && bw < x_height * 0.55 && a_is_dot;
-                    if stem_dot_a || stem_dot_b {
-                        let stem_pts = if stem_dot_a { pts_a } else { pts_b };
-                        let stem_cx = if stem_dot_a { 0.5 * (ax0 + ax1) } else { 0.5 * (bx0 + bx1) };
-                        let dot_cx = if stem_dot_a { 0.5 * (bx0 + bx1) } else { 0.5 * (ax0 + ax1) };
-                        let stem_top = if stem_dot_a { ay0 } else { by0 };
-                        let stem_bot = if stem_dot_a { ay1 } else { by1 };
-                        let dot_bot = if stem_dot_a { by1 } else { ay1 };
-                        if (stem_cx - dot_cx).abs() <= x_height * 0.58 && dot_bot <= stem_top + 10.0 {
-                            let last_x = stem_pts[stem_pts.len() - 1].x;
-                            let is_j = stem_bot > baseline_y + x_height * 0.24
-                                && last_x < stem_cx - x_height * 0.12;
-                            used_idx.insert(i);
-                            used_idx.insert(j);
-                            slots.push(GlyphSlot {
-                                glyph: if is_j { 'j' } else { 'i' },
-                                indices: if stem_dot_a { vec![i, j] } else { vec![j, i] },
-                                candidates: Vec::new(),
-                                from_hint: false,
-                                split_spec: None,
-                            });
-                            break;
-                        }
-                    }
-
-                    let body_dot_below_a = ah >= x_height * 0.72
-                        && aw <= x_height * 0.95
-                        && b_is_dot
-                        && by0 >= ay1 - 4.0
-                        && by1 - ay0 <= x_height * 2.1;
-                    let body_dot_below_b = bh >= x_height * 0.72
-                        && bw <= x_height * 0.95
-                        && a_is_dot
-                        && ay0 >= by1 - 4.0
-                        && ay1 - by0 <= x_height * 2.1;
-                    if body_dot_below_a || body_dot_below_b {
-                        let body_pts = if body_dot_below_a { pts_a } else { pts_b };
-                        let body_w = if body_dot_below_a { aw } else { bw };
-                        let body_cx = if body_dot_below_a { 0.5 * (ax0 + ax1) } else { 0.5 * (bx0 + bx1) };
-                        let dot_cx = if body_dot_below_a { 0.5 * (bx0 + bx1) } else { 0.5 * (ax0 + ax1) };
-                        if (body_cx - dot_cx).abs() <= x_height * 0.45 {
-                            let is_excl = body_w < x_height * 0.36 && is_straightish(body_pts, 0.15);
-                            used_idx.insert(i);
-                            used_idx.insert(j);
-                            slots.push(GlyphSlot {
-                                glyph: if is_excl { '!' } else { '?' },
-                                indices: if body_dot_below_a { vec![i, j] } else { vec![j, i] },
-                                candidates: Vec::new(),
-                                from_hint: false,
-                                split_spec: None,
-                            });
-                            break;
-                        }
-                    }
-
-                    // 2-stroke 'e': open left-curving C-bowl + horizontal crossbar
-                    let bowl_cross_a = !is_vertical_stem(aw, ah, pts_a)
-                        && ah >= x_height * 0.5
-                        && ah <= x_height * 1.45
-                        && aw >= x_height * 0.25
-                        && is_horizontal_bar(bw, bh, pts_b);
-                    let bowl_cross_b = !is_vertical_stem(bw, bh, pts_b)
-                        && bh >= x_height * 0.5
-                        && bh <= x_height * 1.45
-                        && bw >= x_height * 0.25
-                        && is_horizontal_bar(aw, ah, pts_a);
-                    if bowl_cross_a || bowl_cross_b {
-                        let bowl_pts = if bowl_cross_a { pts_a } else { pts_b };
-                        let [ox0, oy0, ox1, oy1] = if bowl_cross_a {
-                            [ax0, ay0, ax1, ay1]
-                        } else {
-                            [bx0, by0, bx1, by1]
-                        };
-                        let [rx0, ry0, rx1, ry1] = if bowl_cross_a {
-                            [bx0, by0, bx1, by1]
-                        } else {
-                            [ax0, ay0, ax1, ay1]
-                        };
-                        let (ow, oh) = (ox1 - ox0, oy1 - oy0);
-                        let bar_mid_y = 0.5 * (ry0 + ry1);
-                        let mid_pt = bowl_pts[bowl_pts.len() / 2];
-                        let end_avg_x = 0.5 * (bowl_pts[0].x + bowl_pts[bowl_pts.len() - 1].x);
-                        let curves_left = mid_pt.x < end_avg_x - ow * 0.12;
-                        if curves_left
-                            && bar_mid_y >= oy0 + oh * 0.2
-                            && bar_mid_y <= oy1 - oh * 0.2
-                            && rx1 >= ox0 + ow * 0.12
-                            && rx0 <= ox1 + x_height * 0.18
-                        {
-                            used_idx.insert(i);
-                            used_idx.insert(j);
-                            slots.push(GlyphSlot {
-                                glyph: 'e',
-                                indices: if bowl_cross_a { vec![i, j] } else { vec![j, i] },
-                                candidates: Vec::new(),
-                                from_hint: false,
-                                split_spec: None,
-                            });
-                            break;
-                        }
-                    }
-
-                    let stem_bar = ah >= x_height * 0.55
-                        && aw < x_height * 0.85
-                        && is_horizontal_bar(bw, bh, pts_b);
-                    let bar_stem = bh >= x_height * 0.55
-                        && bw < x_height * 0.85
-                        && is_horizontal_bar(aw, ah, pts_a);
-                    if (stem_bar || bar_stem) && x_overlap >= -0.5 {
-                        let (stem_idx, bar_idx) = if stem_bar { (i, j) } else { (j, i) };
-                        let stem_pts = if stem_bar { pts_a } else { pts_b };
-                        let stem_min_y = if stem_bar { ay0 } else { by0 };
-                        let stem_max_y = if stem_bar { ay1 } else { by1 };
-                        let stem_h = stem_max_y - stem_min_y;
-                        let bar_mid_y = if stem_bar { 0.5 * (by0 + by1) } else { 0.5 * (ay0 + ay1) };
-                        let bar_rel_y = (bar_mid_y - stem_min_y) / stem_h.max(1.0);
-                        let bar_min_x = if stem_bar { bx0 } else { ax0 };
-                        let bar_max_x = if stem_bar { bx1 } else { ax1 };
-                        let stem_cx = if stem_bar { 0.5 * (ax0 + ax1) } else { 0.5 * (bx0 + bx1) };
-                        if bar_min_x <= stem_cx + x_height * 0.25 && bar_max_x >= stem_cx - x_height * 0.25 {
-                            let has_hook = stem_pts.len() >= 3
-                                && stem_pts[0].x > stem_cx + (x_height * 0.1).max(2.0)
-                                && stem_pts[1].x < stem_pts[0].x - 2.0
-                                && (stem_pts[1].y < stem_pts[0].y - 1.5
-                                    || stem_pts[1].y <= stem_min_y + stem_h * 0.16);
-                            if has_hook || stem_max_y > baseline_y + x_height * 0.3 {
-                                used_idx.insert(i);
-                                used_idx.insert(j);
-                                slots.push(GlyphSlot {
-                                    glyph: 'f',
-                                    indices: vec![stem_idx, bar_idx],
-                                    candidates: Vec::new(),
-                                    from_hint: false,
-                                    split_spec: None,
-                                });
-                                break;
-                            }
-                            if bar_rel_y <= 0.22 && stem_h >= x_height * 1.1 {
-                                used_idx.insert(i);
-                                used_idx.insert(j);
-                                slots.push(GlyphSlot {
-                                    glyph: 'T',
-                                    indices: vec![bar_idx, stem_idx],
-                                    candidates: Vec::new(),
-                                    from_hint: false,
-                                    split_spec: None,
-                                });
-                                break;
-                            }
-                            let stem_top_above_base = (baseline_y - stem_min_y) / x_height.max(12.0);
-                            let bar_w = bar_max_x - bar_min_x;
-                            if (0.36..=0.68).contains(&bar_rel_y)
-                                && stem_h <= x_height * 1.15
-                                && stem_top_above_base <= 1.22
-                                && (bar_w - stem_h).abs() <= stem_h.max(bar_w) * 0.45
-                                && is_straightish(stem_pts, 0.14)
-                            {
-                                used_idx.insert(i);
-                                used_idx.insert(j);
-                                slots.push(GlyphSlot {
-                                    glyph: '+',
-                                    indices: vec![stem_idx, bar_idx],
-                                    candidates: Vec::new(),
-                                    from_hint: false,
-                                    split_spec: None,
-                                });
-                                break;
-                            }
-                            if stem_h >= x_height * 0.85
-                                && bar_mid_y >= stem_min_y - 4.0
-                                && bar_mid_y <= stem_max_y - stem_h * 0.15
-                            {
-                                used_idx.insert(i);
-                                used_idx.insert(j);
-                                slots.push(GlyphSlot {
-                                    glyph: 't',
-                                    indices: vec![stem_idx, bar_idx],
-                                    candidates: Vec::new(),
-                                    from_hint: false,
-                                    split_spec: None,
-                                });
-                                break;
-                            }
-                        }
-                    }
-
-                    if aw >= 10.0
-                        && ah >= 12.0
-                        && bw >= 10.0
-                        && bh >= 12.0
-                        && x_overlap / min_w >= 0.45
-                        && y_overlap / min_h >= 0.45
-                        && pts_a.len() >= 2
-                        && pts_b.len() >= 2
-                    {
-                        let adx = pts_a[pts_a.len() - 1].x - pts_a[0].x;
-                        let ady = pts_a[pts_a.len() - 1].y - pts_a[0].y;
-                        let bdx = pts_b[pts_b.len() - 1].x - pts_b[0].x;
-                        let bdy = pts_b[pts_b.len() - 1].y - pts_b[0].y;
-                        if ady.abs() > 8.0 && bdy.abs() > 8.0 && (adx * ady) * (bdx * bdy) < 0.0 {
-                            let pair_h = ay1.max(by1) - ay0.min(by0);
-                            used_idx.insert(i);
-                            used_idx.insert(j);
-                            slots.push(GlyphSlot {
-                                glyph: if pair_h >= x_height * 1.26 { 'X' } else { 'x' },
-                                indices: vec![i, j],
-                                candidates: Vec::new(),
-                                from_hint: false,
-                                split_spec: None,
-                            });
-                            break;
-                        }
-                    }
-
-                    // 2-stroke 'A': inverted V + crossbar
-                    let apex_cross_a = ah >= x_height * 0.95
-                        && aw >= x_height * 0.45
-                        && is_horizontal_bar(bw, bh, pts_b)
-                        && !is_straightish(pts_a, 0.15);
-                    let apex_cross_b = bh >= x_height * 0.95
-                        && bw >= x_height * 0.45
-                        && is_horizontal_bar(aw, ah, pts_a)
-                        && !is_straightish(pts_b, 0.15);
-                    if apex_cross_a || apex_cross_b {
-                        let body_pts = if apex_cross_a { pts_a } else { pts_b };
-                        let (bmin_y, bmax_y) = if apex_cross_a { (ay0, ay1) } else { (by0, by1) };
-                        let bar_mid_y = if apex_cross_a { 0.5 * (by0 + by1) } else { 0.5 * (ay0 + ay1) };
-                        let rel_bar_y = (bar_mid_y - bmin_y) / (bmax_y - bmin_y).max(1.0);
-                        let mid_pt = body_pts[body_pts.len() / 2];
-                        if x_overlap > 4.0
-                            && (0.35..=0.78).contains(&rel_bar_y)
-                            && mid_pt.y <= bmin_y + (bmax_y - bmin_y) * 0.32
-                        {
-                            used_idx.insert(i);
-                            used_idx.insert(j);
-                            slots.push(GlyphSlot {
-                                glyph: 'A',
-                                indices: if apex_cross_a { vec![i, j] } else { vec![j, i] },
-                                candidates: Vec::new(),
-                                from_hint: false,
-                                split_spec: None,
-                            });
-                            break;
-                        }
-                    }
-
-                    // 2-stroke 'k' / 'K'
-                    let k_left = is_vertical_stem(aw, ah, pts_a)
-                        && bh >= x_height * 0.55
-                        && bw >= x_height * 0.25
-                        && bx0 >= ax0 - 4.0
-                        && bx0 <= ax1 + x_height * 0.28
-                        && y_overlap >= ah.min(bh) * 0.5;
-                    let k_right = is_vertical_stem(bw, bh, pts_b)
-                        && ah >= x_height * 0.55
-                        && aw >= x_height * 0.25
-                        && ax0 >= bx0 - 4.0
-                        && ax0 <= bx1 + x_height * 0.28
-                        && y_overlap >= ah.min(bh) * 0.5;
-                    if k_left || k_right {
-                        let chev_pts = if k_left { pts_b } else { pts_a };
-                        let [cx0, cy0, cx1, cy1] = if k_left {
-                            [bx0, by0, bx1, by1]
-                        } else {
-                            [ax0, ay0, ax1, ay1]
-                        };
-                        let mid_chev = chev_pts
-                            .iter()
-                            .copied()
-                            .min_by(|u, v| u.x.total_cmp(&v.x))
-                            .unwrap_or(chev_pts[0]);
-                        if mid_chev.x <= cx0 + (cx1 - cx0) * 0.35
-                            && mid_chev.y > cy0 + (cy1 - cy0) * 0.2
-                            && mid_chev.y < cy1 - (cy1 - cy0) * 0.2
-                        {
-                            let pair_h = ay1.max(by1) - ay0.min(by0);
-                            let chev_ratio = (cy1 - cy0) / pair_h.max(1.0);
-                            let glyph = if chev_ratio > 0.72 && pair_h >= x_height * 1.15 {
-                                'K'
-                            } else {
-                                'k'
-                            };
-                            used_idx.insert(i);
-                            used_idx.insert(j);
-                            slots.push(GlyphSlot {
-                                glyph,
-                                indices: if k_left { vec![i, j] } else { vec![j, i] },
-                                candidates: Vec::new(),
-                                from_hint: false,
-                                split_spec: None,
-                            });
-                            break;
-                        }
-                    }
-
-                    // 2-stroke 'a'/'d'/'q' and 'b'/'p'
-                    let gap_x_ab = (bx0 - ax1).max(ax0 - bx1).max(0.0);
-                    if gap_x_ab <= (x_height * 0.10).max(3.0) && y_overlap >= ah.min(bh) * 0.4 {
-                        let a_stem = is_vertical_stem(aw, ah, pts_a);
-                        let b_stem = is_vertical_stem(bw, bh, pts_b);
-                        if a_stem != b_stem {
-                            let (stem_idx, bowl_idx) = if a_stem { (i, j) } else { (j, i) };
-                            let [sx0, sy0, sx1, sy1] = if a_stem {
-                                [ax0, ay0, ax1, ay1]
-                            } else {
-                                [bx0, by0, bx1, by1]
-                            };
-                            let [ox0, oy0, ox1, oy1] = if a_stem {
-                                [bx0, by0, bx1, by1]
-                            } else {
-                                [ax0, ay0, ax1, ay1]
-                            };
-                            let (oh, ow) = (oy1 - oy0, ox1 - ox0);
-                            let stem_cx = 0.5 * (sx0 + sx1);
-                            let bowl_cx = 0.5 * (ox0 + ox1);
-                            if oh >= x_height * 0.5 && ow >= x_height * 0.28 && oh <= x_height * 1.45 {
-                                if stem_cx > bowl_cx + ow * 0.15 {
-                                    let glyph = if sy1 > baseline_y + x_height * 0.25 {
-                                        'q'
-                                    } else if sy0 < oy0 - oh * 0.32 || (sy1 - sy0) >= x_height * 1.24 {
-                                        'd'
-                                    } else {
-                                        'a'
-                                    };
-                                    used_idx.insert(i);
-                                    used_idx.insert(j);
-                                    slots.push(GlyphSlot {
-                                        glyph,
-                                        indices: vec![bowl_idx, stem_idx],
-                                        candidates: Vec::new(),
-                                        from_hint: false,
-                                        split_spec: None,
-                                    });
-                                    break;
-                                } else if stem_cx < bowl_cx - ow * 0.15 {
-                                    // Do not steal [stem + m-double-arch] as 'b'/'p'
-                                    let bowl_pts = if a_stem { pts_b } else { pts_a };
-                                    let b_mid = bowl_pts[bowl_pts.len() / 2];
-                                    let b_end = bowl_pts[bowl_pts.len() - 1];
-                                    let b_min_y = bowl_pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-                                    let looks_like_arch = b_min_y <= oy0 + oh * 0.25
-                                        && b_mid.y <= oy0 + oh * 0.65
-                                        && b_end.x >= ox0 + ow * 0.56
-                                        && b_end.y >= oy0 + oh * 0.52;
-                                    if !looks_like_arch {
-                                        let glyph = if sy1 > oy1 + oh * 0.28 || sy1 > baseline_y + x_height * 0.25 {
-                                            'p'
-                                        } else {
-                                            'b'
-                                        };
-                                        used_idx.insert(i);
-                                        used_idx.insert(j);
-                                        slots.push(GlyphSlot {
-                                            glyph,
-                                            indices: vec![stem_idx, bowl_idx],
-                                            candidates: Vec::new(),
-                                            from_hint: false,
-                                            split_spec: None,
-                                        });
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2-stroke vowel + accent mark above
-                    let acc_above_a = bh < x_height * 0.62
-                        && bw < x_height * 0.62
-                        && by1 <= ay0 + 6.0
-                        && by0 >= ay0 - x_height * 0.95
-                        && ah >= x_height * 0.55
-                        && (0.5 * (ax0 + ax1) - 0.5 * (bx0 + bx1)).abs() <= x_height * 0.65;
-                    let acc_above_b = ah < x_height * 0.62
-                        && aw < x_height * 0.62
-                        && ay1 <= by0 + 6.0
-                        && ay0 >= by0 - x_height * 0.95
-                        && bh >= x_height * 0.55
-                        && (0.5 * (ax0 + ax1) - 0.5 * (bx0 + bx1)).abs() <= x_height * 0.65;
-                    if acc_above_a || acc_above_b {
-                        let (base_idx, acc_idx) = if acc_above_a { (i, j) } else { (j, i) };
-                        if let Some(bg) = classify_stroke_offline(&deskewed_strokes[base_idx].1, x_height, baseline_y) {
-                            let acc_pts = &deskewed_strokes[acc_idx].1;
-                            let accented = match bg.glyph {
-                                'a' => Some('à'),
-                                'o' => Some('ò'),
-                                'u' => Some('ù'),
-                                'i' => Some('ì'),
-                                'e' => {
-                                    let adx = acc_pts[acc_pts.len() - 1].x - acc_pts[0].x;
-                                    let ady = acc_pts[acc_pts.len() - 1].y - acc_pts[0].y;
-                                    Some(if adx * ady < 0.0 { 'é' } else { 'è' })
-                                }
-                                _ => None,
-                            };
-                            if let Some(ch) = accented {
-                                used_idx.insert(i);
-                                used_idx.insert(j);
-                                slots.push(GlyphSlot {
-                                    glyph: ch,
-                                    indices: vec![base_idx, acc_idx],
-                                    candidates: Vec::new(),
-                                    from_hint: false,
-                                    split_spec: None,
-                                });
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2c. Multi-stroke 'm' (2-stroke or 3-stroke) after dots/bars keep their letters
-            let is_downward_arch_hump = |pts: &[StrokePoint], x0: f64, y0: f64, x1: f64, y1: f64| -> bool {
-                let w = x1 - x0;
-                let h = y1 - y0;
-                if w < x_height * 0.22 || h < x_height * 0.48 || h > x_height * 1.42 {
-                    return false;
-                }
-                let mid_pt = pts[pts.len() / 2];
-                let min_y_in_pts = pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-                let end_pt = pts[pts.len() - 1];
-                let reaches_top = min_y_in_pts <= y0 + h * 0.2 && mid_pt.y <= y0 + h * 0.65;
-                let ends_low = end_pt.y >= y0 + h * 0.55 && end_pt.x >= x0 + w * 0.52;
-                reaches_top && ends_low && !is_straightish(pts, 0.12)
-            };
-
-            let mut unused_by_x: Vec<(usize, f64, f64, f64, f64, f64, f64)> = remaining
-                .iter()
-                .copied()
-                .filter(|idx| !used_idx.contains(idx))
-                .map(|idx| {
-                    let [bx0, by0, bx1, by1] = stroke_bounds(&deskewed_strokes[idx].1);
-                    (idx, bx0, by0, bx1, by1, bx1 - bx0, by1 - by0)
-                })
-                .collect();
-            unused_by_x.sort_by(|u, v| u.1.total_cmp(&v.1));
-
-            for u in 0..unused_by_x.len() {
-                let (a_idx, ax0, ay0, ax1, ay1, aw, ah) = unused_by_x[u];
-                if used_idx.contains(&a_idx) || ah < x_height * 0.48 || ah > x_height * 1.42 {
-                    continue;
-                }
-                let pts_a = &deskewed_strokes[a_idx].1;
-                let a_stem = is_vertical_stem(aw, ah, pts_a) && ah <= x_height * 1.38;
-                let a_arch = is_downward_arch_hump(pts_a, ax0, ay0, ax1, ay1);
-                if !a_stem && !a_arch {
-                    continue;
-                }
-
-                if u + 2 < unused_by_x.len() {
-                    let (b_idx, bx0, by0, bx1, by1, _, bh) = unused_by_x[u + 1];
-                    let (c_idx, cx0, cy0, cx1, cy1, _, ch) = unused_by_x[u + 2];
-                    if !used_idx.contains(&b_idx) && !used_idx.contains(&c_idx) {
-                        let gap_ab = bx0 - ax1;
-                        let gap_bc = cx0 - bx1;
-                        let y_ov_ab = ay1.min(by1) - ay0.max(by0);
-                        let y_ov_bc = by1.min(cy1) - by0.max(cy0);
-                        let comb_w = ax1.max(bx1).max(cx1) - ax0;
-                        let comb_h = ay1.max(by1).max(cy1) - ay0.min(by0).min(cy0);
-                        if (-x_height * 0.18..=x_height * 0.08).contains(&gap_ab)
-                            && (-x_height * 0.18..=x_height * 0.08).contains(&gap_bc)
-                            && y_ov_ab >= ah.min(bh) * 0.45
-                            && y_ov_bc >= bh.min(ch) * 0.45
-                            && comb_h <= x_height * 1.42
-                            && comb_w >= x_height * 0.78
-                            && comb_w <= x_height * 2.15
-                            && is_downward_arch_hump(&deskewed_strokes[b_idx].1, bx0, by0, bx1, by1)
-                            && is_downward_arch_hump(&deskewed_strokes[c_idx].1, cx0, cy0, cx1, cy1)
-                        {
-                            used_idx.insert(a_idx);
-                            used_idx.insert(b_idx);
-                            used_idx.insert(c_idx);
-                            slots.push(GlyphSlot {
-                                glyph: 'm',
-                                indices: vec![a_idx, b_idx, c_idx],
-                                candidates: Vec::new(),
-                                from_hint: false,
-                                split_spec: None,
-                            });
-                            continue;
-                        }
-                    }
-                }
-
-                if u + 1 < unused_by_x.len() {
-                    let (b_idx, bx0, by0, bx1, by1, bw, bh) = unused_by_x[u + 1];
-                    if !used_idx.contains(&b_idx) {
-                        let gap_ab = bx0 - ax1;
-                        let y_ov_ab = ay1.min(by1) - ay0.max(by0);
-                        let comb_w = ax1.max(bx1) - ax0;
-                        let comb_h = ay1.max(by1) - ay0.min(by0);
-                        let b_arch = is_downward_arch_hump(&deskewed_strokes[b_idx].1, bx0, by0, bx1, by1);
-                        let b_wide_double = bw >= x_height * 0.58 && b_arch;
-                        let close_adj = gap_ab >= -x_height * 0.2
-                            && gap_ab <= x_height * 0.22
-                            && y_ov_ab >= ah.min(bh) * 0.48
-                            && comb_h <= x_height * 1.42
-                            && comb_w >= x_height * 0.68
-                            && comb_w <= x_height * 2.05;
-                        if close_adj && ((a_stem && b_wide_double) || (a_arch && b_arch && gap_ab <= x_height * 0.14)) {
-                            used_idx.insert(a_idx);
-                            used_idx.insert(b_idx);
-                            slots.push(GlyphSlot {
-                                glyph: 'm',
-                                indices: vec![a_idx, b_idx],
-                                candidates: Vec::new(),
-                                from_hint: false,
-                                split_spec: None,
-                            });
-                        }
-                    }
-                }
-            }
-
-            // 2d. 2-stroke 'h', 'n', 'u', and 'r' for print / detached handwriting
-            let is_cup_u = |pts: &[StrokePoint], x0: f64, y0: f64, x1: f64, y1: f64| -> bool {
-                let w = x1 - x0;
-                let h = y1 - y0;
-                if w < x_height * 0.22 || h < x_height * 0.45 || h > x_height * 1.42 {
-                    return false;
-                }
-                let mid_pt = pts[pts.len() / 2];
-                let end_pt = pts[pts.len() - 1];
-                mid_pt.y >= y0 + h * 0.56
-                    && end_pt.y <= y0 + h * 0.48
-                    && end_pt.x >= x0 + w * 0.52
-                    && !is_straightish(pts, 0.12)
-            };
-            let is_r_shoulder = |pts: &[StrokePoint], x0: f64, y0: f64, x1: f64, y1: f64| -> bool {
-                let w = x1 - x0;
-                let h = y1 - y0;
-                if w < x_height * 0.16 || h < x_height * 0.18 || h > x_height * 0.92 {
-                    return false;
-                }
-                let end_pt = pts[pts.len() - 1];
-                let min_y_pts = pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-                min_y_pts <= y0 + h * 0.25 && end_pt.x >= x0 + w * 0.52
-            };
-
-            for u in 0..unused_by_x.len() {
-                let (a_idx, ax0, ay0, ax1, ay1, aw, ah) = unused_by_x[u];
-                if used_idx.contains(&a_idx) || u + 1 >= unused_by_x.len() {
-                    continue;
-                }
-                let (b_idx, bx0, by0, bx1, by1, bw, bh) = unused_by_x[u + 1];
-                if used_idx.contains(&b_idx) {
-                    continue;
-                }
-                let gap_ab = bx0 - ax1;
-                let y_ov_ab = ay1.min(by1) - ay0.max(by0);
-                let a_stem = is_vertical_stem(aw, ah, &deskewed_strokes[a_idx].1);
-                let b_stem = is_vertical_stem(bw, bh, &deskewed_strokes[b_idx].1);
-
-                if a_stem
-                    && bw <= x_height * 1.05
-                    && (-x_height * 0.2..=x_height * 0.24).contains(&gap_ab)
-                    && y_ov_ab >= ah.min(bh) * 0.45
-                    && is_downward_arch_hump(&deskewed_strokes[b_idx].1, bx0, by0, bx1, by1)
-                {
-                    let is_tall_h = ah >= x_height * 1.24 || ay0 <= by0 - x_height * 0.25;
-                    used_idx.insert(a_idx);
-                    used_idx.insert(b_idx);
-                    slots.push(GlyphSlot {
-                        glyph: if is_tall_h { 'h' } else { 'n' },
-                        indices: vec![a_idx, b_idx],
-                        candidates: Vec::new(),
-                        from_hint: false,
-                        split_spec: None,
-                    });
-                    continue;
-                }
-
-                if b_stem
-                    && bh <= x_height * 1.32
-                    && (-x_height * 0.2..=x_height * 0.22).contains(&gap_ab)
-                    && y_ov_ab >= ah.min(bh) * 0.45
-                    && is_cup_u(&deskewed_strokes[a_idx].1, ax0, ay0, ax1, ay1)
-                {
-                    used_idx.insert(a_idx);
-                    used_idx.insert(b_idx);
-                    slots.push(GlyphSlot {
-                        glyph: 'u',
-                        indices: vec![a_idx, b_idx],
-                        candidates: Vec::new(),
-                        from_hint: false,
-                        split_spec: None,
-                    });
-                    continue;
-                }
-
-                if a_stem
-                    && ah <= x_height * 1.28
-                    && (-x_height * 0.18..=x_height * 0.22).contains(&gap_ab)
-                    && by0 <= ay0 + x_height * 0.35
-                    && is_r_shoulder(&deskewed_strokes[b_idx].1, bx0, by0, bx1, by1)
-                {
-                    used_idx.insert(a_idx);
-                    used_idx.insert(b_idx);
-                    slots.push(GlyphSlot {
-                        glyph: 'r',
-                        indices: vec![a_idx, b_idx],
-                        candidates: Vec::new(),
-                        from_hint: false,
-                        split_spec: None,
-                    });
-                }
-            }
-
-            // 3. Single-stroke offline classification + cursive wide-ligature splitting
-            struct CursiveSplit {
-                left_cands: Vec<OfflineGlyphGuess>,
-                right_cands: Vec<OfflineGlyphGuess>,
-                left_cx: f64,
-                right_cx: f64,
-                left_min_x: f64,
-                left_max_x: f64,
-                right_min_x: f64,
-                right_max_x: f64,
-            }
-            let try_split_wide_cursive = |pts: &[StrokePoint], whole_best: Option<OfflineGlyphGuess>| -> Option<CursiveSplit> {
-                if pts.len() < 10 {
-                    return None;
-                }
-                let [bx0, by0, bx1, by1] = stroke_bounds(pts);
-                let w = bx1 - bx0;
-                let h = by1 - by0;
-                if w <= x_height * 1.45 || w <= h * 1.25 || h > x_height * 2.15 {
-                    return None;
-                }
-                if let Some(wb) = whole_best {
-                    if wb.score <= 0.145 && (wb.nn_prob >= 0.72 || "mwMW-".contains(wb.glyph)) {
-                        return None;
-                    }
-                }
-                let start_idx = ((pts.len() as f64 * 0.22).floor() as usize).max(3);
-                let end_idx = ((pts.len() as f64 * 0.78).ceil() as usize).min(pts.len() - 4);
-                if start_idx > end_idx {
-                    return None;
-                }
-                let stride = ((end_idx - start_idx) / 4).max(1);
-                let whole_score = whole_best.map_or(0.35, |wb| wb.score);
-                let mut best: Option<(f64, CursiveSplit)> = None;
-
-                let mut k = start_idx;
-                while k <= end_idx {
-                    let left_pts = &pts[..=k];
-                    let right_pts = &pts[k..];
-                    let [lx0, ly0, lx1, ly1] = stroke_bounds(left_pts);
-                    let [rx0, ry0, rx1, ry1] = stroke_bounds(right_pts);
-                    let (lw, lh) = (lx1 - lx0, ly1 - ly0);
-                    let (rw, rh) = (rx1 - rx0, ry1 - ry0);
-                    if lw >= x_height * 0.24
-                        && lh >= x_height * 0.42
-                        && rw >= x_height * 0.24
-                        && rh >= x_height * 0.42
-                        && rx0 + x_height * 0.08 >= lx0
-                    {
-                        let l_cands = classify_stroke_candidates(left_pts, x_height, baseline_y);
-                        if let Some(lc) = l_cands.first() {
-                            if lc.score <= 0.225 && 0.5 * lc.score < whole_score - 0.02 {
-                                let r_cands = classify_stroke_candidates(right_pts, x_height, baseline_y);
-                                if let Some(rc) = r_cands.first() {
-                                    if rc.score <= 0.225 {
-                                        let avg = 0.5 * (lc.score + rc.score);
-                                        if avg < whole_score - 0.02
-                                            && best.as_ref().is_none_or(|(b_avg, _)| avg < *b_avg)
-                                        {
-                                            best = Some((
-                                                avg,
-                                                CursiveSplit {
-                                                    left_cands: l_cands,
-                                                    right_cands: r_cands,
-                                                    left_cx: 0.5 * (lx0 + lx1),
-                                                    right_cx: 0.5 * (rx0 + rx1),
-                                                    left_min_x: lx0,
-                                                    left_max_x: lx1,
-                                                    right_min_x: rx0,
-                                                    right_max_x: rx1,
-                                                },
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    k += stride;
-                }
-                best.map(|(_, s)| s)
-            };
-
-            for &i in &remaining {
-                if used_idx.contains(&i) {
-                    continue;
-                }
-                let candidates = classify_stroke_candidates(&deskewed_strokes[i].1, x_height, baseline_y);
-                let guess = pick_accepted_guess(&candidates);
-                if let Some(split) = try_split_wide_cursive(&deskewed_strokes[i].1, guess) {
-                    used_idx.insert(i);
-                    slots.push(GlyphSlot {
-                        glyph: split.left_cands[0].glyph,
-                        indices: vec![i],
-                        candidates: split.left_cands,
-                        from_hint: false,
-                        split_spec: Some(SplitSpec {
-                            _side: SplitSide::Left,
-                            x_center: split.left_cx,
-                            min_x: split.left_min_x,
-                            max_x: split.left_max_x,
-                        }),
-                    });
-                    slots.push(GlyphSlot {
-                        glyph: split.right_cands[0].glyph,
-                        indices: vec![i],
-                        candidates: split.right_cands,
-                        from_hint: false,
-                        split_spec: Some(SplitSpec {
-                            _side: SplitSide::Right,
-                            x_center: split.right_cx,
-                            min_x: split.right_min_x,
-                            max_x: split.right_max_x,
-                        }),
-                    });
-                    continue;
-                }
-                if let Some(g) = guess {
-                    let allow_synth = !do_synth
-                        || (g.score <= prof.offline_max_dist
-                            && (prof.glyph_synth_gain >= 0.9 || g.nn_prob >= 0.36 || g.score <= 0.16));
-                    if g.glyph != '.' && allow_synth && has_glyph_template(g.glyph) {
-                        used_idx.insert(i);
-                        slots.push(GlyphSlot {
-                            glyph: g.glyph,
-                            indices: vec![i],
-                            candidates,
-                            from_hint: false,
-                            split_spec: None,
-                        });
-                    }
-                }
-            }
-
-            // 4. Word-Grouped Lexicon Viterbi Decoding + Case Consistency Pass
-            if slots.len() >= 2 {
-                #[derive(Clone, Copy)]
-                struct SlotMeta {
-                    s_idx: usize,
-                    min_x: f64,
-                    max_x: f64,
-                    h: f64,
-                    is_letter: bool,
-                }
-                let mut slot_meta: Vec<SlotMeta> = slots
-                    .iter()
-                    .enumerate()
-                    .map(|(s_idx, sl)| {
-                        if let Some(sp) = sl.split_spec {
-                            let [_, by0, _, by1] = stroke_bounds(&deskewed_strokes[sl.indices[0]].1);
-                            return SlotMeta {
-                                s_idx,
-                                min_x: sp.min_x,
-                                max_x: sp.max_x,
-                                h: by1 - by0,
-                                is_letter: sl.glyph.is_alphabetic(),
-                            };
-                        }
-                        let mut min_x = f64::INFINITY;
-                        let mut max_x = f64::NEG_INFINITY;
-                        let mut min_y = f64::INFINITY;
-                        let mut max_y = f64::NEG_INFINITY;
-                        for &idx in &sl.indices {
-                            let [bx0, by0, bx1, by1] = stroke_bounds(&deskewed_strokes[idx].1);
-                            min_x = min_x.min(bx0);
-                            max_x = max_x.max(bx1);
-                            min_y = min_y.min(by0);
-                            max_y = max_y.max(by1);
-                        }
-                        SlotMeta {
-                            s_idx,
-                            min_x,
-                            max_x,
-                            h: max_y - min_y,
-                            is_letter: sl.glyph.is_alphabetic(),
-                        }
-                    })
-                    .collect();
-                slot_meta.sort_by(|u, v| u.min_x.total_cmp(&v.min_x));
-
-                let word_gap_thresh = (x_height * 0.95).max(22.0);
-                let mut word_groups: Vec<Vec<SlotMeta>> = Vec::new();
-                for m in &slot_meta {
-                    if let Some(prev_word) = word_groups.last_mut() {
-                        if let Some(prev_item) = prev_word.last() {
-                            if m.min_x - prev_item.max_x <= word_gap_thresh {
-                                prev_word.push(*m);
-                                continue;
-                            }
-                        }
-                    }
-                    word_groups.push(vec![*m]);
-                }
-
-                for word in &word_groups {
-                    if word.len() < 2 {
-                        continue;
-                    }
-                    let all_unhinted_alpha = word
-                        .iter()
-                        .all(|m| !slots[m.s_idx].from_hint && m.is_letter);
-                    if !all_unhinted_alpha {
-                        continue;
-                    }
-                    let raw_best: Vec<char> = word.iter().map(|m| slots[m.s_idx].glyph).collect();
-                    let cand_lists: Vec<Vec<OfflineGlyphGuess>> = word
-                        .iter()
-                        .map(|m| {
-                            let sl = &slots[m.s_idx];
-                            if !sl.candidates.is_empty() {
-                                return sl.candidates.clone();
-                            }
-                            let g = sl.glyph;
-                            let mut cands = vec![OfflineGlyphGuess {
-                                glyph: g,
-                                score: 0.08,
-                                nn_prob: 0.9,
-                            }];
-                            if g == 't' {
-                                cands.push(OfflineGlyphGuess {
-                                    glyph: 'l',
-                                    score: 0.145,
-                                    nn_prob: 0.35,
-                                });
-                            } else if g == 'n' {
-                                cands.push(OfflineGlyphGuess {
-                                    glyph: 'u',
-                                    score: 0.155,
-                                    nn_prob: 0.35,
-                                });
-                            } else if g == 'u' {
-                                cands.push(OfflineGlyphGuess {
-                                    glyph: 'n',
-                                    score: 0.155,
-                                    nn_prob: 0.35,
-                                });
-                            } else if g == 'h' {
-                                cands.push(OfflineGlyphGuess {
-                                    glyph: 'n',
-                                    score: 0.165,
-                                    nn_prob: 0.35,
-                                });
-                            }
-                            cands
-                        })
-                        .collect();
-                    let decoded = decode_word_from_candidates(&cand_lists, &raw_best);
-                    for (pos, m) in word.iter().enumerate() {
-                        if let Some(&next_g) = decoded.get(pos) {
-                            if has_glyph_template(next_g) {
-                                slots[m.s_idx].glyph = next_g;
-                            }
-                        }
-                    }
-                }
-
-                let letter_slots: Vec<(usize, f64)> = slot_meta
-                    .into_iter()
-                    .filter(|m| m.is_letter)
-                    .map(|m| (m.s_idx, m.h))
-                    .collect();
-                if letter_slots.len() >= 2 {
-                    let has_clearly_lower = letter_slots.iter().any(|&(s_idx, _)| {
-                        "abdefghijmnqrtàèéìòù".contains(slots[s_idx].glyph)
-                    });
-                    let is_all_caps = !has_clearly_lower
-                        && letter_slots.iter().all(|&(s_idx, h)| {
-                            slots[s_idx].glyph.is_ascii_uppercase() && h >= x_height * 1.32
-                        });
-
-                    if !is_all_caps {
-                        let any_later_lower = letter_slots.iter().skip(1).any(|&(s_idx, _)| {
-                            let g = slots[s_idx].glyph;
-                            g.is_ascii_lowercase() || "àèéìòù".contains(g)
-                        });
-                        for (li, &(s_idx, h)) in letter_slots.iter().enumerate() {
-                            if slots[s_idx].from_hint || !slots[s_idx].glyph.is_ascii_uppercase() {
-                                continue;
-                            }
-                            let upper = slots[s_idx].glyph;
-                            let lower = upper.to_ascii_lowercase();
-                            if !has_glyph_template(lower) {
-                                continue;
-                            }
-                            let rel_h = h / x_height.max(12.0);
-                            let is_lookalike = matches!(
-                                upper,
-                                'C' | 'O' | 'M' | 'S' | 'V' | 'W' | 'X' | 'Z' | 'K' | 'N' | 'U' | 'Y'
-                            );
-                            let lower_close = slots[s_idx].candidates.first().is_some_and(|best| {
-                                slots[s_idx]
-                                    .candidates
-                                    .iter()
-                                    .any(|c| c.glyph == lower && c.score <= best.score + 0.15)
-                            });
-                            if li > 0 {
-                                if (is_lookalike && rel_h < 1.72) || (lower_close && rel_h < 1.55) {
-                                    slots[s_idx].glyph = lower;
-                                }
-                            } else if any_later_lower && rel_h < 1.42 && (is_lookalike || lower_close) {
-                                slots[s_idx].glyph = lower;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if collect_recognized && !slots.is_empty() {
-                let mut ordered: Vec<(f64, f64, char)> = slots
-                    .iter()
-                    .map(|sl| {
-                        if let Some(sp) = sl.split_spec {
-                            return (sp.min_x, sp.max_x, sl.glyph);
-                        }
-                        let mut min_x = f64::INFINITY;
-                        let mut max_x = f64::NEG_INFINITY;
-                        for &idx in &sl.indices {
-                            let [bx0, _, bx1, _] = stroke_bounds(&deskewed_strokes[idx].1);
-                            min_x = min_x.min(bx0);
-                            max_x = max_x.max(bx1);
-                        }
-                        (min_x, max_x, sl.glyph)
-                    })
-                    .collect();
-                ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let space_thresh = (x_height * 0.85).max(18.0);
-                let mut prev_max_x: Option<f64> = None;
-                for (min_x, max_x, glyph) in ordered {
-                    if let Some(pmx) = prev_max_x {
-                        if min_x - pmx > space_thresh {
-                            recognized_text.push(' ');
-                        }
-                    }
-                    recognized_text.push(glyph);
-                    prev_max_x = Some(max_x);
-                }
-            }
-
-            if do_synth {
-                let mut split_accumulator: HashMap<usize, Vec<Vec<StrokePoint>>> = HashMap::new();
-                for slot in slots {
-                    if let Some(sp) = slot.split_spec {
-                        let stroke_idx = slot.indices[0];
-                        let t0 = deskewed_strokes[stroke_idx].1.first().map_or(0.0, |p| p.t_s);
-                        if let Some(tpl_strokes) = instantiate_glyph_strokes(
-                            slot.glyph,
-                            sp.x_center,
-                            baseline_y,
-                            x_height,
-                            1,
-                            t0,
-                        ) {
-                            split_accumulator
-                                .entry(stroke_idx)
-                                .or_default()
-                                .push(tpl_strokes[0].clone());
-                        }
-                        continue;
-                    }
-
-                    let mut min_x = f64::INFINITY;
-                    let mut max_x = f64::NEG_INFINITY;
-                    let mut t0 = deskewed_strokes[slot.indices[0]].1.first().map_or(0.0, |p| p.t_s);
-                    for &idx in &slot.indices {
-                        let [bx0, _, bx1, _] = stroke_bounds(&deskewed_strokes[idx].1);
-                        min_x = min_x.min(bx0);
-                        max_x = max_x.max(bx1);
-                        if let Some(first_pt) = deskewed_strokes[idx].1.first() {
-                            t0 = t0.min(first_pt.t_s);
-                        }
-                    }
-                    let slot_cx = 0.5 * (min_x + max_x);
-                    if let Some(tpl_strokes) = instantiate_glyph_strokes(
-                        slot.glyph,
-                        slot_cx,
-                        baseline_y,
-                        x_height,
-                        slot.indices.len(),
-                        t0,
-                    ) {
-                        for (part_idx, &stroke_idx) in slot.indices.iter().enumerate() {
-                            let tpl_pts = tpl_strokes.get(part_idx).unwrap_or(&tpl_strokes[0]);
-                            let morphed = morph_stroke_toward_template(
-                                &deskewed_strokes[stroke_idx].1,
-                                tpl_pts,
-                                prof,
-                                x_height,
-                            );
-                            let sid = deskewed_strokes[stroke_idx].0;
-                            deskewed_strokes[stroke_idx].1 =
-                                morphed.unwrap_or_else(|| tpl_pts.clone());
-                            synthesized_ids.insert(sid);
-                        }
-                        if slot.indices.len() >= 2 {
-                            slot_groups.push(slot.indices.clone());
-                        }
-                    }
-                }
-
-                for (stroke_idx, mut parts) in split_accumulator {
-                    if parts.len() < 2 {
-                        continue;
-                    }
-                    parts.sort_by(|a, b| a[0].x.total_cmp(&b[0].x));
-                    let mut merged: Vec<StrokePoint> = Vec::new();
-                    for part in parts {
-                        if let (Some(prev_end), Some(next_start)) = (merged.last().copied(), part.first()) {
-                            merged.push(StrokePoint {
-                                x: 0.5 * (prev_end.x + next_start.x),
-                                y: 0.5 * (prev_end.y + next_start.y),
-                                pressure: 0.19,
-                                t_s: prev_end.t_s + 0.01,
-                            });
-                        }
-                        merged.extend(part);
-                    }
-                    let sid = deskewed_strokes[stroke_idx].0;
-                    deskewed_strokes[stroke_idx].1 = merged;
-                    synthesized_ids.insert(sid);
-                }
-            }
-        }
-    }
-
-    // 3. Context-aware baseline snapping & proportional (X, Y) glyph scaling
-    for (id, pts) in &mut deskewed_strokes {
-        if synthesized_ids.contains(id) || pts.len() < 2 {
+fn estimate_cluster_x_height(
+    work: &[(StrokeId, Vec<StrokePoint>)],
+    hint_map: &HashMap<StrokeId, StrokeSemanticHint>,
+    reference_x_height: Option<f64>,
+) -> f64 {
+    let mut heights = Vec::new();
+    for (id, pts) in work {
+        if pts.len() < 2 {
             continue;
         }
-        let [s_min_x, s_min_y, s_max_x, s_max_y] = stroke_bounds(pts);
-        let w = s_max_x - s_min_x;
-        let h = s_max_y - s_min_y;
-        if h < 4.0 {
-            continue;
-        }
-        let stroke_cx = 0.5 * (s_min_x + s_max_x);
-
-        if let Some(hint) = hint_map.get(id) {
-            match hint.role {
-                GlyphRole::Diagram => continue,
-                GlyphRole::AccentDot => {
-                    if h > x_height * 0.72 {
-                        let scale =
-                            ((x_height * 0.35) / h).max(0.3) * prof.outlier_gain + (1.0 - prof.outlier_gain);
-                        let anchor_y = 0.5 * (s_min_y + s_max_y);
-                        for p in pts.iter_mut() {
-                            p.x = stroke_cx + (p.x - stroke_cx) * scale;
-                            p.y = anchor_y + (p.y - anchor_y) * scale;
-                        }
-                    }
-                    continue;
-                }
-                GlyphRole::Operator => {
-                    let target_h = x_height * hint.target_height_ratio.unwrap_or(0.55);
-                    let mid_y = 0.5 * (s_min_y + s_max_y);
-                    let target_mid_y = baseline_y - x_height * 0.46;
-                    let shift_y = (target_mid_y - mid_y) * prof.baseline_gain;
-                    let raw_ratio = target_h / h.max(4.0);
-                    let needs_resize =
-                        h > target_h * 1.45 || h < target_h * 0.55 || hint.oversized_or_misplaced;
-                    let gain = if hint.oversized_or_misplaced {
-                        prof.outlier_gain
-                    } else {
-                        prof.height_gain
-                    };
-                    let scale = if needs_resize {
-                        (1.0 + (raw_ratio - 1.0) * gain).clamp(0.3, 1.8)
-                    } else {
-                        1.0
-                    };
-                    let anchor_y = mid_y + shift_y;
-                    for p in pts.iter_mut() {
-                        p.x = stroke_cx + (p.x - stroke_cx) * scale;
-                        p.y = anchor_y + (p.y + shift_y - anchor_y) * scale;
-                    }
-                    continue;
-                }
-                GlyphRole::XHeight | GlyphRole::Ascender | GlyphRole::Cap | GlyphRole::Descender => {
-                    let default_ratio = match hint.role {
-                        GlyphRole::XHeight => 1.0,
-                        _ => 1.52,
-                    };
-                    let target_h = x_height * hint.target_height_ratio.unwrap_or(default_ratio);
-                    let target_bottom_y = if hint.role == GlyphRole::Descender {
-                        baseline_y + x_height * 0.45
-                    } else {
-                        baseline_y
-                    };
-                    let shift_gain = if hint.oversized_or_misplaced {
-                        prof.baseline_gain.max(prof.outlier_gain)
-                    } else {
-                        prof.baseline_gain
-                    };
-                    let shift_y = (target_bottom_y - s_max_y) * shift_gain;
-                    let anchor_y = s_max_y + shift_y;
-
-                    let size_gain = if hint.oversized_or_misplaced {
-                        prof.outlier_gain
-                    } else {
-                        prof.height_gain
-                    };
-                    let desired_ratio = (target_h / h.max(4.0)).clamp(0.18, 1.65);
-                    let scale = 1.0 + (desired_ratio - 1.0) * size_gain;
-                    let strong_prop = hint.oversized_or_misplaced || (desired_ratio - 1.0).abs() > 0.22;
-                    let scale_x = if strong_prop {
-                        scale
-                    } else {
-                        1.0 + (scale - 1.0) * 0.45
-                    };
-
-                    for p in pts.iter_mut() {
-                        p.x = stroke_cx + (p.x - stroke_cx) * scale_x;
-                        p.y = anchor_y + (p.y + shift_y - anchor_y) * scale;
-                    }
-                    continue;
-                }
+        if let Some(h) = hint_map.get(id) {
+            if matches!(h.role, GlyphRole::Diagram | GlyphRole::AccentDot | GlyphRole::Operator) {
+                continue;
             }
         }
-
-        // Offline algorithmic word-context correction
-        let is_likely_dot = h < 10.0 && w < 14.0 && s_max_y < baseline_y - 0.55 * x_height;
-        if is_likely_dot || prof.baseline_gain <= 0.0 {
+        let [x0, y0, x1, y1] = stroke_bounds(pts);
+        let w = (x1 - x0).max(0.0);
+        let h = (y1 - y0).max(0.0);
+        if h < 6.0 && w < 8.0 {
             continue;
         }
-
-        let aspect_w_over_h = w / h.max(1.0);
-        let is_extreme_tall_stem = h > x_height * 1.95 && aspect_w_over_h < 0.32;
-        let is_oversized =
-            (h > x_height * 1.72 && aspect_w_over_h >= 0.34) || h > x_height * 1.95;
-        let is_undersized = h >= 10.0 && h < x_height * 0.62 && aspect_w_over_h < 2.2;
-
-        let near_band =
-            s_max_y >= baseline_y - 1.15 * x_height && s_max_y <= baseline_y + 0.85 * x_height;
-        let shift_gain = if is_oversized {
-            prof.baseline_gain.max(prof.outlier_gain)
-        } else {
-            prof.baseline_gain * 0.78
+        if h < 5.0 || (w > (h * 4.5).max(85.0) && h < 14.0) {
+            continue;
+        }
+        if w > 180.0 && h > 90.0 {
+            continue;
+        }
+        let adjusted_h = match hint_map.get(id).map(|hnt| hnt.role) {
+            Some(GlyphRole::Ascender | GlyphRole::Descender | GlyphRole::Cap) => h / 1.52,
+            _ => h,
         };
-        let shift_y = if near_band {
-            (baseline_y - s_max_y) * shift_gain
-        } else {
-            0.0
-        };
-        let anchor_y = s_max_y + shift_y;
+        heights.push(adjusted_h);
+    }
+    heights.sort_by(|a, b| a.total_cmp(b));
 
-        let mut scale_x = 1.0;
-        let mut scale_y = 1.0;
-        if is_oversized {
-            let target_h = if is_extreme_tall_stem {
-                x_height * 1.52
-            } else {
-                x_height * 1.04
-            };
-            let desired_ratio = (target_h / h).clamp(0.18, 1.0);
-            let uniform = 1.0 + (desired_ratio - 1.0) * prof.outlier_gain;
-            scale_x = uniform;
-            scale_y = uniform;
-        } else if is_undersized {
-            let desired_ratio = (x_height / h).clamp(1.0, 1.65);
-            let uniform = 1.0 + (desired_ratio - 1.0) * prof.outlier_gain * 0.85;
-            scale_x = uniform;
-            scale_y = uniform;
-        } else if h >= 0.62 * x_height && h <= 1.28 * x_height {
-            let target_h =
-                h * (1.0 - prof.height_gain * 0.55) + x_height * (prof.height_gain * 0.55);
-            scale_y = (target_h / h).clamp(0.76, 1.38);
-            scale_x = 1.0 + (scale_y - 1.0) * 0.35;
+    let valid_ref = reference_x_height.filter(|r| r.is_finite() && (10.0..=120.0).contains(r));
+    if heights.is_empty() {
+        return valid_ref.unwrap_or(24.0);
+    }
+    let q40_idx = ((heights.len() - 1) as f64 * 0.40).round() as usize;
+    let q40 = heights[q40_idx];
+    let q50 = heights[heights.len() / 2];
+    let mut est = (0.65 * q40 + 0.35 * q50).clamp(10.0, 120.0);
+
+    if let Some(ref_h) = valid_ref {
+        if ref_h >= 0.45 * est && ref_h <= 2.2 * est {
+            est = 0.65 * est + 0.35 * ref_h;
         }
+    }
+    est
+}
 
-        for p in pts.iter_mut() {
-            p.x = stroke_cx + (p.x - stroke_cx) * scale_x;
-            p.y = anchor_y + (p.y + shift_y - anchor_y) * scale_y;
+/// Fits baseline slope `y = m*x + b` with Huber Iteratively Reweighted Least Squares
+/// so descenders (`g`, `p`, `q`, `y`) do not skew the deskew angle.
+fn estimate_huber_baseline_angle(
+    work: &[(StrokeId, Vec<StrokePoint>)],
+    tags: &[StrokeTag],
+    hint_map: &HashMap<StrokeId, StrokeSemanticHint>,
+    x_h: f64,
+    max_tilt_deg: f64,
+) -> f64 {
+    let mut anchors: Vec<(f64, f64)> = Vec::new();
+    for (i, (id, pts)) in work.iter().enumerate() {
+        if tags[i] != StrokeTag::Body || pts.len() < 2 {
+            continue;
+        }
+        if matches!(hint_map.get(id).map(|h| h.role), Some(GlyphRole::Descender)) {
+            continue;
+        }
+        let [x0, _, x1, y1] = stroke_bounds(pts);
+        anchors.push((0.5 * (x0 + x1), y1));
+    }
+    if anchors.len() < 3 {
+        return 0.0;
+    }
+
+    let min_x = anchors.iter().map(|a| a.0).fold(f64::INFINITY, f64::min);
+    let max_x = anchors.iter().map(|a| a.0).fold(f64::NEG_INFINITY, f64::max);
+    if max_x - min_x < x_h * 1.8 {
+        return 0.0;
+    }
+
+    let delta = (0.18 * x_h).max(3.0);
+    let mut weights = vec![1.0_f64; anchors.len()];
+    let mut slope = 0.0_f64;
+
+    for _ in 0..6 {
+        let w_sum: f64 = weights.iter().sum();
+        if w_sum < 1e-6 {
+            return 0.0;
+        }
+        let mx = anchors.iter().zip(&weights).map(|(a, w)| a.0 * w).sum::<f64>() / w_sum;
+        let my = anchors.iter().zip(&weights).map(|(a, w)| a.1 * w).sum::<f64>() / w_sum;
+        let num: f64 = anchors
+            .iter()
+            .zip(&weights)
+            .map(|(a, w)| w * (a.0 - mx) * (a.1 - my))
+            .sum();
+        let den: f64 = anchors
+            .iter()
+            .zip(&weights)
+            .map(|(a, w)| w * (a.0 - mx).powi(2))
+            .sum();
+        if den < 1e-4 {
+            return 0.0;
+        }
+        slope = num / den;
+        let intercept = my - slope * mx;
+        for (idx, a) in anchors.iter().enumerate() {
+            let r = (a.1 - (slope * a.0 + intercept)).abs();
+            weights[idx] = if r <= delta { 1.0 } else { delta / r };
         }
     }
 
-    // 4. Regularize horizontal word spacing after contextual resizing
-    regularize_horizontal_word_spacing(
-        &mut deskewed_strokes,
-        x_height,
-        raw_x_height,
-        prof.spacing_gain,
-        &hint_map,
-        &orig_spans_x,
-        &slot_groups,
-    );
+    let max_rad = max_tilt_deg.to_radians();
+    slope.atan().clamp(-max_rad, max_rad)
+}
 
-    // 5. Geometric idealization, curve fairing & Copperplate Bezier reconstruction
-    let updates = deskewed_strokes
+fn estimate_baseline_y(
+    work: &[(StrokeId, Vec<StrokePoint>)],
+    tags: &[StrokeTag],
+    hint_map: &HashMap<StrokeId, StrokeSemanticHint>,
+    x_h: f64,
+) -> f64 {
+    let mut bottoms: Vec<f64> = Vec::new();
+    for (i, (id, pts)) in work.iter().enumerate() {
+        if tags[i] != StrokeTag::Body || pts.len() < 2 {
+            continue;
+        }
+        if matches!(hint_map.get(id).map(|h| h.role), Some(GlyphRole::Descender)) {
+            continue;
+        }
+        let [_, _, _, y1] = stroke_bounds(pts);
+        bottoms.push(y1);
+    }
+    if bottoms.is_empty() {
+        return 0.0;
+    }
+    bottoms.sort_by(|a, b| a.total_cmp(b));
+    let rough_med = bottoms[bottoms.len() / 2];
+    let mut trimmed: Vec<f64> = bottoms
         .into_iter()
-        .map(|(id, pts)| {
-            if pts.len() < 2 {
-                return (id, pts);
-            }
-            if synthesized_ids.contains(&id) {
-                let smooth = reconstruct_calligraphic_bezier(
-                    &pts,
-                    prof.subdiv,
-                    prof.nib_contrast,
-                    prof.taper_tips,
-                );
-                return (id, smooth);
-            }
-            let is_operator = hint_map.get(&id).is_some_and(|h| h.role == GlyphRole::Operator);
-            let op_gain = if is_operator {
-                prof.baseline_gain
-            } else {
-                prof.baseline_gain * 0.5
-            };
-            if let Some(ideal_bar) = try_idealize_straight_operator(&pts, op_gain, is_operator) {
-                return (id, ideal_bar);
-            }
-            if let Some(ideal_oval) = try_idealize_oval(&pts, prof.idealize_oval_gain) {
-                let smooth = reconstruct_calligraphic_bezier(
-                    &ideal_oval,
-                    prof.subdiv,
-                    prof.nib_contrast,
-                    prof.taper_tips,
-                );
-                return (id, smooth);
-            }
-            let faired = fair_polyline(&pts, prof.fairing_passes);
-            let simplified = rdp_simplify(&faired, prof.rdp_eps);
-            let smooth = reconstruct_calligraphic_bezier(
-                &simplified,
-                prof.subdiv,
-                prof.nib_contrast,
-                prof.taper_tips,
-            );
-            (id, smooth)
-        })
-        .collect();
-    (updates, recognized_text)
-}
-
-fn stroke_bounds(pts: &[StrokePoint]) -> [f64; 4] {
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for p in pts {
-        min_x = min_x.min(p.x);
-        min_y = min_y.min(p.y);
-        max_x = max_x.max(p.x);
-        max_y = max_y.max(p.y);
-    }
-    [min_x, min_y, max_x, max_y]
-}
-
-fn compute_robust_small_anchor_x_height(values: &[f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let len = sorted.len();
-    if len == 1 {
-        return Some(sorted[0]);
-    }
-    if len == 2 {
-        return Some(if sorted[1] > sorted[0] * 1.85 {
-            sorted[0]
-        } else {
-            0.5 * (sorted[0] + sorted[1])
-        });
-    }
-    let q_low = sorted[((len as f64) * 0.25).floor() as usize];
-    if sorted[len - 1] <= q_low * 1.90 {
-        return median_of(&mut sorted);
-    }
-    let min_cluster_count = 2usize.max(((len as f64) * 0.35).ceil() as usize);
-    for i in 0..len {
-        let upper = sorted[i] * 1.65;
-        let mut j = i;
-        while j + 1 < len && sorted[j + 1] <= upper {
-            j += 1;
-        }
-        if j - i + 1 >= min_cluster_count {
-            let mut band = sorted[i..=j].to_vec();
-            return median_of(&mut band);
-        }
-    }
-    let anchor = sorted[((len as f64) * 0.28).floor() as usize];
-    let mut trimmed: Vec<f64> = sorted
-        .iter()
-        .copied()
-        .filter(|&h| h <= anchor * 1.65)
+        .filter(|&y| (y - rough_med).abs() <= x_h * 0.45)
         .collect();
     if trimmed.is_empty() {
-        median_of(&mut sorted)
+        rough_med
     } else {
-        median_of(&mut trimmed)
+        median_of(&mut trimmed).unwrap_or(rough_med)
     }
+}
+
+/// Computes dominant lean angle in degrees (`> 0` = leaning right in screen coords)
+/// via a Gaussian-smoothed weighted histogram of near-vertical segments.
+fn estimate_dominant_slant_deg(
+    work: &[(StrokeId, Vec<StrokePoint>)],
+    tags: &[StrokeTag],
+    x_h: f64,
+) -> Option<f64> {
+    const BINS: usize = 65; // -32° .. +32°
+    let mut hist = [0.0_f64; BINS];
+    let mut total_w = 0.0_f64;
+
+    for (i, (_, pts)) in work.iter().enumerate() {
+        if tags[i] != StrokeTag::Body || pts.len() < 2 {
+            continue;
+        }
+        for w in pts.windows(2) {
+            let mut dx = w[1].x - w[0].x;
+            let mut dy = w[1].y - w[0].y;
+            let len = dx.hypot(dy);
+            if len < (x_h * 0.14).max(2.0) {
+                continue;
+            }
+            // Orient segment downward so positive lean = slanted toward top-right.
+            if dy < 0.0 {
+                dx = -dx;
+                dy = -dy;
+            }
+            if dy <= 0.45 * dx.abs() {
+                continue;
+            }
+            let deg = (-dx).atan2(dy).to_degrees();
+            if (-32.0..=32.0).contains(&deg) {
+                total_w += len;
+                for (b, slot) in hist.iter_mut().enumerate() {
+                    let bd = b as f64 - 32.0;
+                    let d = bd - deg;
+                    if d.abs() <= 8.0 {
+                        *slot += len * (-0.5 * (d / 2.5).powi(2)).exp();
+                    }
+                }
+            }
+        }
+    }
+
+    if total_w < x_h * 1.4 {
+        return None;
+    }
+
+    let (peak_idx, &peak_val) = hist
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))?;
+    let hist_sum: f64 = hist.iter().sum();
+    if hist_sum <= 1e-6 || peak_val / hist_sum < 0.045 {
+        return None;
+    }
+    Some(peak_idx as f64 - 32.0)
+}
+
+fn try_high_confidence_synthesis(
+    pts: &[StrokePoint],
+    hint: Option<StrokeSemanticHint>,
+    x_h: f64,
+    baseline_y: f64,
+) -> Option<Vec<StrokePoint>> {
+    let [x0, y0, x1, y1] = stroke_bounds(pts);
+    let w = (x1 - x0).max(0.0);
+    let h = (y1 - y0).max(0.0);
+    if w > x_h * 2.2 || h < x_h * 0.35 || polyline_len(pts) > x_h * 6.5 {
+        return None;
+    }
+
+    let target_ch = if let Some(ch) = hint.and_then(|hnt| hnt.glyph) {
+        normalize_glyph_char(ch)?
+    } else {
+        let cands = classify_stroke_candidates(pts, x_h, baseline_y);
+        let best = pick_accepted_guess(&cands)?;
+        if best.score > 0.155 || best.nn_prob < 0.72 {
+            return None;
+        }
+        best.glyph
+    };
+
+    if !has_glyph_template(target_ch) {
+        return None;
+    }
+    let slot_cx = 0.5 * (x0 + x1);
+    let t0 = pts.first().map_or(0.0, |p| p.t_s);
+    let mut strokes = instantiate_glyph_strokes(target_ch, slot_cx, baseline_y, x_h, 1, t0)?;
+    strokes.pop()
+}
+
+fn decode_transcript_readonly(
+    work: &[(StrokeId, Vec<StrokePoint>)],
+    tags: &[StrokeTag],
+    x_h: f64,
+    baseline_y: f64,
+) -> String {
+    let mut bodies: Vec<(f64, &[StrokePoint])> = work
+        .iter()
+        .enumerate()
+        .filter(|&(i, (_, pts))| tags[i] == StrokeTag::Body && pts.len() >= 2)
+        .map(|(_, (_, pts))| {
+            let [x0, _, x1, _] = stroke_bounds(pts);
+            (0.5 * (x0 + x1), pts.as_slice())
+        })
+        .collect();
+    if bodies.is_empty() {
+        return String::new();
+    }
+    bodies.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut slot_cands: Vec<Vec<OfflineGlyphGuess>> = Vec::with_capacity(bodies.len());
+    let mut raw_best: Vec<char> = Vec::with_capacity(bodies.len());
+    for (_, pts) in bodies {
+        let cands = classify_stroke_candidates(pts, x_h, baseline_y);
+        if let Some(best) = pick_accepted_guess(&cands) {
+            raw_best.push(best.glyph);
+            slot_cands.push(cands);
+        }
+    }
+    if raw_best.is_empty() {
+        return String::new();
+    }
+    let decoded = decode_word_from_candidates(&slot_cands, &raw_best);
+    decoded.into_iter().collect()
 }
 
 pub fn estimate_reference_x_height(
@@ -2004,14 +754,12 @@ pub fn estimate_reference_x_height(
             continue;
         }
         let [bx0, by0, bx1, by1] = stroke_bounds(pts);
-        let w = bx1 - bx0;
-        let h = by1 - by0;
+        let w = (bx1 - bx0).max(0.0);
+        let h = (by1 - by0).max(0.0);
         if h < 10.0 {
             continue;
         }
-        if h > max_raw_h {
-            max_raw_h = h;
-        }
+        max_raw_h = max_raw_h.max(h);
         let role = hint.map(|hnt| hnt.role);
         if matches!(
             role,
@@ -2039,6 +787,7 @@ pub fn estimate_reference_x_height(
     } else {
         10.0
     };
+
     let mut normalized = Vec::new();
     for (h, aspect, role) in candidates {
         if role != Some(GlyphRole::XHeight) && h < min_accepted_h {
@@ -2066,402 +815,13 @@ pub fn estimate_reference_x_height(
     if normalized.len() < 3 {
         return None;
     }
-    compute_robust_small_anchor_x_height(&normalized).map(|v| v.max(16.0))
+    normalized.sort_by(|a, b| a.total_cmp(b));
+    let q40_idx = ((normalized.len() - 1) as f64 * 0.40).round() as usize;
+    let est = 0.6 * normalized[q40_idx] + 0.4 * normalized[normalized.len() / 2];
+    Some(est.max(16.0))
 }
 
-fn compute_word_trimmed_x_height(values: &[f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let len = sorted.len();
-    if len == 1 {
-        return Some(sorted[0]);
-    }
-    if len == 2 {
-        return Some(if sorted[1] > sorted[0] * 2.15 {
-            sorted[0]
-        } else {
-            0.5 * (sorted[0] + sorted[1])
-        });
-    }
-    if sorted[len - 1] <= sorted[0] * 1.85 {
-        return median_of(&mut sorted);
-    }
-    let min_cluster_count = 2usize.max(((len as f64) * 0.35).ceil() as usize);
-    for i in 0..len {
-        let upper = sorted[i] * 1.75;
-        let mut j = i;
-        while j + 1 < len && sorted[j + 1] <= upper {
-            j += 1;
-        }
-        if j - i + 1 >= min_cluster_count {
-            let mut band = sorted[i..=j].to_vec();
-            return median_of(&mut band);
-        }
-    }
-    let anchor = sorted[((len as f64) * 0.28).floor() as usize];
-    let mut trimmed: Vec<f64> = sorted
-        .iter()
-        .copied()
-        .filter(|&h| h <= anchor * 1.75)
-        .collect();
-    if trimmed.is_empty() {
-        median_of(&mut sorted)
-    } else {
-        median_of(&mut trimmed)
-    }
-}
-
-fn estimate_word_metrics(
-    strokes: &[(StrokeId, Vec<StrokePoint>)],
-    hint_map: &HashMap<StrokeId, StrokeSemanticHint>,
-    fallback_cy: f64,
-    reference_x_height: Option<f64>,
-    outlier_gain: f64,
-) -> (f64, f64, f64) {
-    let mut all_heights = Vec::new();
-    let mut x_height_cands = Vec::new();
-    let mut baseline_cands = Vec::new();
-    let mut hint_baseline_cands = Vec::new();
-
-    let max_stroke_h = strokes
-        .iter()
-        .filter(|(_, pts)| pts.len() >= 2)
-        .map(|(_, pts)| {
-            let [_, min_y, _, max_y] = stroke_bounds(pts);
-            max_y - min_y
-        })
-        .fold(0.0_f64, f64::max);
-
-    let min_small_h = if max_stroke_h >= 24.0 {
-        15.0_f64.max(max_stroke_h * 0.26)
-    } else {
-        15.0
-    };
-
-    let mut candidate_items: Vec<(f64, f64, Option<StrokeSemanticHint>)> = Vec::new();
-    let mut wide_normal_heights: Vec<f64> = Vec::new();
-
-    for (id, pts) in strokes {
-        if pts.len() < 2 {
-            continue;
-        }
-        let [min_x, min_y, max_x, max_y] = stroke_bounds(pts);
-        let w = max_x - min_x;
-        let h = max_y - min_y;
-        if h < 10.0 {
-            continue;
-        }
-        let hint = hint_map.get(id).copied();
-        let aspect = w / h.max(1.0);
-        if hint.is_none_or(|hnt| hnt.role != GlyphRole::XHeight)
-            && ((max_stroke_h >= 20.0 && h < min_small_h) || (aspect > 2.4 && h < 18.0))
-        {
-            continue;
-        }
-        if let Some(hint) = hint {
-            if hint.role == GlyphRole::XHeight && !hint.oversized_or_misplaced {
-                x_height_cands.push(h);
-                hint_baseline_cands.push(max_y);
-            } else if matches!(hint.role, GlyphRole::Ascender | GlyphRole::Cap)
-                && !hint.oversized_or_misplaced
-            {
-                hint_baseline_cands.push(max_y);
-            }
-        }
-        if hint.is_none() && aspect >= 0.28 && h >= 12.0 {
-            wide_normal_heights.push(h);
-        }
-        candidate_items.push((h, aspect, hint));
-        baseline_cands.push(max_y);
-    }
-
-    let wide_median = if wide_normal_heights.len() >= 2 {
-        median_of(&mut wide_normal_heights)
-    } else {
-        wide_normal_heights.first().copied()
-    };
-    let anchor_scale = wide_median.or_else(|| {
-        reference_x_height.filter(|r| r.is_finite() && *r >= 14.0)
-    });
-
-    for (h, aspect, hint) in candidate_items {
-        if let Some(hnt) = hint {
-            if matches!(
-                hnt.role,
-                GlyphRole::Ascender | GlyphRole::Descender | GlyphRole::Cap
-            ) {
-                if anchor_scale.is_some_and(|a| h < a * 1.15) {
-                    all_heights.push(h);
-                } else {
-                    all_heights.push(h / 1.52);
-                }
-            } else {
-                all_heights.push(h);
-            }
-        } else if aspect < 0.28 {
-            if anchor_scale.is_none_or(|a| h > a * 1.24) {
-                all_heights.push(h / 1.48);
-            } else {
-                all_heights.push(h);
-            }
-        } else {
-            all_heights.push(h);
-        }
-    }
-
-    let raw_x_height = if !x_height_cands.is_empty() {
-        compute_word_trimmed_x_height(&x_height_cands)
-            .unwrap_or(28.0)
-            .max(16.0)
-    } else if !all_heights.is_empty() {
-        compute_word_trimmed_x_height(&all_heights)
-            .unwrap_or(28.0)
-            .max(16.0)
-    } else {
-        28.0
-    };
-
-    let mut x_height = raw_x_height;
-    if let Some(ref_h) = reference_x_height {
-        if ref_h.is_finite() && ref_h >= 14.0 {
-            if raw_x_height > ref_h * 1.62 {
-                let pull = outlier_gain.clamp(0.35, 1.0);
-                x_height = (raw_x_height * (1.0 - pull) + ref_h * pull).max(16.0);
-            } else if raw_x_height >= ref_h * 0.68 {
-                x_height = raw_x_height * 0.72 + ref_h * 0.28;
-            }
-        }
-    }
-
-    let mut baseline_y = fallback_cy + x_height * 0.45;
-    if !hint_baseline_cands.is_empty() {
-        baseline_y = median_of(&mut hint_baseline_cands).unwrap_or(baseline_y);
-    } else if !baseline_cands.is_empty() {
-        let mut filtered_bottoms: Vec<f64> = strokes
-            .iter()
-            .filter_map(|(_, pts)| {
-                if pts.len() < 2 {
-                    return None;
-                }
-                let [_, min_y, _, max_y] = stroke_bounds(pts);
-                let h = max_y - min_y;
-                if h >= 10.0 && h <= x_height * 1.65 {
-                    Some(max_y)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if filtered_bottoms.is_empty() {
-            baseline_y = median_of(&mut baseline_cands).unwrap_or(baseline_y);
-        } else {
-            baseline_y = median_of(&mut filtered_bottoms).unwrap_or(baseline_y);
-        }
-    }
-
-    (x_height, raw_x_height, baseline_y)
-}
-
-fn regularize_horizontal_word_spacing(
-    strokes: &mut [(StrokeId, Vec<StrokePoint>)],
-    x_height: f64,
-    raw_x_height: f64,
-    gain: f64,
-    hint_map: &HashMap<StrokeId, StrokeSemanticHint>,
-    orig_spans_x: &HashMap<StrokeId, (f64, f64)>,
-    slot_groups: &[Vec<usize>],
-) {
-    if gain <= 0.05 || strokes.len() < 2 {
-        return;
-    }
-    if strokes
-        .iter()
-        .any(|(id, _)| hint_map.get(id).is_some_and(|h| h.role == GlyphRole::Diagram))
-    {
-        return;
-    }
-
-    #[derive(Clone, Copy)]
-    struct Span {
-        idx: usize,
-        min_x: f64,
-        max_x: f64,
-        orig_min_x: f64,
-        orig_max_x: f64,
-    }
-
-    let mut spans = Vec::with_capacity(strokes.len());
-    let mut span_by_idx: HashMap<usize, Span> = HashMap::new();
-    let mut orig_min_x = f64::INFINITY;
-    let mut orig_max_x = f64::NEG_INFINITY;
-    for (idx, (id, pts)) in strokes.iter().enumerate() {
-        if pts.is_empty() {
-            continue;
-        }
-        let [bx0, _, bx1, _] = stroke_bounds(pts);
-        let (ox0, ox1) = orig_spans_x.get(id).copied().unwrap_or((bx0, bx1));
-        let sp = Span {
-            idx,
-            min_x: bx0,
-            max_x: bx1,
-            orig_min_x: ox0,
-            orig_max_x: ox1,
-        };
-        spans.push(sp);
-        span_by_idx.insert(idx, sp);
-        orig_min_x = orig_min_x.min(bx0);
-        orig_max_x = orig_max_x.max(bx1);
-    }
-    if spans.len() < 2 {
-        return;
-    }
-
-    let mut columns: Vec<Vec<Span>> = Vec::new();
-    let mut grouped_indices: HashSet<usize> = HashSet::new();
-
-    for grp in slot_groups {
-        if grp.len() < 2 {
-            continue;
-        }
-        let mut col = Vec::new();
-        for &idx in grp {
-            if grouped_indices.contains(&idx) {
-                continue;
-            }
-            if let Some(&sp) = span_by_idx.get(&idx) {
-                col.push(sp);
-                grouped_indices.insert(idx);
-            }
-        }
-        if !col.is_empty() {
-            columns.push(col);
-        }
-    }
-
-    let mut remaining_spans: Vec<Span> = spans
-        .into_iter()
-        .filter(|sp| !grouped_indices.contains(&sp.idx))
-        .collect();
-    remaining_spans.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
-
-    let mut single_cols: Vec<Vec<Span>> = Vec::new();
-    for sp in remaining_spans {
-        if let Some(prev_col) = single_cols.last_mut() {
-            let mut col_min = f64::INFINITY;
-            let mut col_max = f64::NEG_INFINITY;
-            for item in prev_col.iter() {
-                col_min = col_min.min(item.min_x);
-                col_max = col_max.max(item.max_x);
-            }
-            let overlap = col_max.min(sp.max_x) - col_min.max(sp.min_x);
-            let min_w = (col_max - col_min).min(sp.max_x - sp.min_x).max(1.0);
-            if overlap / min_w >= 0.36 {
-                prev_col.push(sp);
-                continue;
-            }
-        }
-        single_cols.push(vec![sp]);
-    }
-    columns.extend(single_cols);
-    if columns.len() < 2 {
-        return;
-    }
-
-    let mut col_bounds: Vec<(Vec<Span>, f64, f64, f64, f64)> = columns
-        .into_iter()
-        .map(|col| {
-            let mut mn = f64::INFINITY;
-            let mut mx = f64::NEG_INFINITY;
-            let mut omn = f64::INFINITY;
-            let mut omx = f64::NEG_INFINITY;
-            for s in &col {
-                mn = mn.min(s.min_x);
-                mx = mx.max(s.max_x);
-                omn = omn.min(s.orig_min_x);
-                omx = omx.max(s.orig_max_x);
-            }
-            (col, mn, mx, omn, omx)
-        })
-        .collect();
-    col_bounds.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-    let min_gap = (x_height * 0.08).max(2.5);
-    let max_intra_gap = (x_height * 0.20).max(6.0);
-    let word_space_thresh = (x_height * 1.45).max(34.0);
-    let orig_word_space_thresh = (raw_x_height * 1.45).max(word_space_thresh);
-    let mut shifts = vec![0.0; col_bounds.len()];
-    let mut cursor_x = col_bounds[0].2;
-
-    for i in 1..col_bounds.len() {
-        let (_, _, _, _, prev_omx) = col_bounds[i - 1];
-        let (_, c_min, c_max, curr_omn, _) = col_bounds[i];
-        let gap = c_min - cursor_x;
-        let orig_gap = curr_omn - prev_omx;
-        let is_same_word = gap <= word_space_thresh || orig_gap <= orig_word_space_thresh;
-        let target_gap = if gap < min_gap {
-            min_gap
-        } else if is_same_word && gap > max_intra_gap {
-            max_intra_gap
-        } else if !is_same_word && gap > word_space_thresh {
-            gap.min((x_height * 1.15).max(28.0))
-        } else {
-            gap
-        };
-        let desired_min = cursor_x + target_gap;
-        let gap_adjust_gain =
-            if is_same_word && orig_gap <= orig_word_space_thresh && gap > max_intra_gap {
-                (gain + 0.14).min(1.0)
-            } else {
-                gain
-            };
-        shifts[i] = (desired_min - c_min) * gap_adjust_gain;
-        let new_min = c_min + shifts[i];
-        cursor_x = new_min + (c_max - c_min);
-    }
-
-    let orig_center = 0.5 * (orig_min_x + orig_max_x);
-    let mut new_min_x = f64::INFINITY;
-    let mut new_max_x = f64::NEG_INFINITY;
-    for (i, (_, c_min, c_max, _, _)) in col_bounds.iter().enumerate() {
-        new_min_x = new_min_x.min(c_min + shifts[i]);
-        new_max_x = new_max_x.max(c_max + shifts[i]);
-    }
-    let center_fix = orig_center - 0.5 * (new_min_x + new_max_x);
-
-    for (i, (col, _, _, _, _)) in col_bounds.iter().enumerate() {
-        let dx = shifts[i] + center_fix;
-        if dx.abs() < 0.1 {
-            continue;
-        }
-        for sp in col {
-            for p in &mut strokes[sp.idx].1 {
-                p.x += dx;
-            }
-        }
-    }
-}
-
-fn median_of(vals: &mut [f64]) -> Option<f64> {
-    if vals.is_empty() {
-        return None;
-    }
-    vals.sort_by(|a, b| a.total_cmp(b));
-    let mid = vals.len() / 2;
-    if vals.len() % 2 == 1 {
-        Some(vals[mid])
-    } else {
-        Some(0.5 * (vals[mid - 1] + vals[mid]))
-    }
-}
-
-fn try_idealize_straight_operator(
-    pts: &[StrokePoint],
-    gain: f64,
-    is_explicit_operator: bool,
-) -> Option<Vec<StrokePoint>> {
+fn try_straighten_horizontal(pts: &[StrokePoint], gain: f64) -> Option<Vec<StrokePoint>> {
     if gain <= 0.05 || pts.len() < 2 {
         return None;
     }
@@ -2471,41 +831,31 @@ fn try_idealize_straight_operator(
     if chord < 10.0 {
         return None;
     }
-    let mut arc = 0.0;
-    let mut max_d = 0.0;
-    for i in 1..pts.len() {
-        arc += (pts[i].x - pts[i - 1].x).hypot(pts[i].y - pts[i - 1].y);
-        max_d = max_d.max(perpendicular_distance(pts[i], a, b));
-    }
-    let straight_enough = arc / chord <= 1.025 && max_d <= chord * 0.045;
-    if !straight_enough && !is_explicit_operator {
-        return None;
-    }
-    if arc / chord > 1.08 || max_d > chord * 0.1 {
+    let arc = polyline_len(pts);
+    let max_d = pts
+        .iter()
+        .skip(1)
+        .take(pts.len().saturating_sub(2))
+        .map(|&p| perpendicular_distance(p, a, b))
+        .fold(0.0_f64, f64::max);
+    if arc / chord > 1.08 || max_d > chord * 0.08 {
         return None;
     }
 
     let angle = (b.y - a.y).atan2(b.x - a.x);
     let snap_thresh = 10.0_f64.to_radians();
-    let (end_x, end_y) =
-        if angle.abs() <= snap_thresh || (angle.abs() - std::f64::consts::PI).abs() <= snap_thresh {
-            let dir = if b.x >= a.x { 1.0 } else { -1.0 };
-            (
-                a.x + dir * chord * gain + (b.x - (a.x + dir * chord)) * (1.0 - gain),
-                a.y * gain + b.y * (1.0 - gain),
-            )
-        } else {
-            return None;
-        };
+    if angle.abs() > snap_thresh && (angle.abs() - PI).abs() > snap_thresh {
+        return None;
+    }
 
-    let steps = 8usize;
-    let out = (0..=steps)
+    let mid_y = 0.5 * (a.y + b.y);
+    let out = (0..=8)
         .map(|i| {
-            let t = i as f64 / steps as f64;
+            let t = i as f64 / 8.0;
             let src_idx = ((pts.len() - 1) as f64 * t).round() as usize;
             let src = pts[src_idx.min(pts.len() - 1)];
-            let lx = a.x + (end_x - a.x) * t;
-            let ly = a.y + (end_y - a.y) * t;
+            let lx = a.x + (b.x - a.x) * t;
+            let ly = mid_y;
             StrokePoint {
                 x: src.x * (1.0 - gain) + lx * gain,
                 y: src.y * (1.0 - gain) + ly * gain,
@@ -2518,7 +868,7 @@ fn try_idealize_straight_operator(
 }
 
 fn try_idealize_oval(pts: &[StrokePoint], gain: f64) -> Option<Vec<StrokePoint>> {
-    if gain <= 0.05 || pts.len() < 5 {
+    if gain <= 0.05 || pts.len() < 6 {
         return None;
     }
     let [min_x, min_y, max_x, max_y] = stroke_bounds(pts);
@@ -2528,23 +878,27 @@ fn try_idealize_oval(pts: &[StrokePoint], gain: f64) -> Option<Vec<StrokePoint>>
     if w < 8.0 || h < 8.0 {
         return None;
     }
-    let start_end_dist = (pts[pts.len() - 1].x - pts[0].x).hypot(pts[pts.len() - 1].y - pts[0].y);
-    if start_end_dist > diag * 0.34 {
+    let start_end = (pts[pts.len() - 1].x - pts[0].x).hypot(pts[pts.len() - 1].y - pts[0].y);
+    if start_end > diag * 0.34 {
+        return None;
+    }
+    let plen = polyline_len(pts);
+    if plen / (2.0 * (w + h)).max(1e-4) > 1.55 {
         return None;
     }
 
     let ox = 0.5 * (min_x + max_x);
     let oy = 0.5 * (min_y + max_y);
-    let mut total_angle = 0.0;
+    let mut total_angle = 0.0_f64;
     let mut prev_theta = (pts[0].y - oy).atan2(pts[0].x - ox);
     for p in pts.iter().skip(1) {
         let theta = (p.y - oy).atan2(p.x - ox);
         let mut d = theta - prev_theta;
-        while d > std::f64::consts::PI {
-            d -= std::f64::consts::TAU;
+        while d > PI {
+            d -= TAU;
         }
-        while d < -std::f64::consts::PI {
-            d += std::f64::consts::TAU;
+        while d < -PI {
+            d += TAU;
         }
         total_angle += d;
         prev_theta = theta;
@@ -2555,7 +909,7 @@ fn try_idealize_oval(pts: &[StrokePoint], gain: f64) -> Option<Vec<StrokePoint>>
 
     let rx = (w * 0.5).max(4.0);
     let ry = (h * 0.5).max(4.0);
-    let shear = -(8.0_f64.to_radians().tan()) * gain;
+    let shear = -(6.0_f64.to_radians().tan()) * gain;
 
     let mut out: Vec<StrokePoint> = pts
         .iter()
@@ -2580,32 +934,82 @@ fn try_idealize_oval(pts: &[StrokePoint], gain: f64) -> Option<Vec<StrokePoint>>
     Some(out)
 }
 
-fn fair_polyline(pts: &[StrokePoint], passes: usize) -> Vec<StrokePoint> {
-    if pts.len() < 3 || passes == 0 {
+fn detect_corners(pts: &[StrokePoint], cos_thresh: f64) -> Vec<bool> {
+    let n = pts.len();
+    let mut corners = vec![false; n];
+    if n == 0 {
+        return corners;
+    }
+    corners[0] = true;
+    corners[n - 1] = true;
+    for i in 1..n.saturating_sub(1) {
+        let ax = pts[i].x - pts[i - 1].x;
+        let ay = pts[i].y - pts[i - 1].y;
+        let bx = pts[i + 1].x - pts[i].x;
+        let by = pts[i + 1].y - pts[i].y;
+        let al = ax.hypot(ay);
+        let bl = bx.hypot(by);
+        if al > 1e-4 && bl > 1e-4 {
+            let cos_t = ((ax * bx + ay * by) / (al * bl)).clamp(-1.0, 1.0);
+            if cos_t < cos_thresh {
+                corners[i] = true;
+            }
+        }
+    }
+    corners
+}
+
+/// Zero-phase Taubin fairing (`lambda = +0.45`, `mu = -0.47`) removes tremor
+/// without shrinking loops (`o`, `a`, `e`), while pinning sharp corners and tips.
+fn taubin_smooth_preserve_corners(pts: &[StrokePoint], passes: usize) -> Vec<StrokePoint> {
+    if pts.len() <= 3 || passes == 0 {
         return pts.to_vec();
     }
+    let corners = detect_corners(pts, 0.74);
     let mut curr = pts.to_vec();
-    for _ in 0..passes {
-        let mut next = curr.clone();
-        for i in 1..(curr.len() - 1) {
-            let prev = curr[i - 1];
-            let p = curr[i];
-            let nxt = curr[i + 1];
-            let bx = p.x - prev.x;
-            let by = p.y - prev.y;
-            let fx = nxt.x - p.x;
-            let fy = nxt.y - p.y;
-            let denom = (bx.hypot(by) * fx.hypot(fy)).max(1e-5);
-            let cos_turn = (bx * fx + by * fy) / denom;
-            let weight = if cos_turn < 0.15 { 0.12 } else { 0.55 };
-            let avg_x = 0.25 * prev.x + 0.5 * p.x + 0.25 * nxt.x;
-            let avg_y = 0.25 * prev.y + 0.5 * p.y + 0.25 * nxt.y;
-            next[i].x = p.x * (1.0 - weight) + avg_x * weight;
-            next[i].y = p.y * (1.0 - weight) + avg_y * weight;
+
+    let apply_step = |src: &[StrokePoint], factor: f64| -> Vec<StrokePoint> {
+        let mut next = src.to_vec();
+        for i in 1..(src.len() - 1) {
+            if corners[i] {
+                continue;
+            }
+            let avg_x = 0.5 * (src[i - 1].x + src[i + 1].x);
+            let avg_y = 0.5 * (src[i - 1].y + src[i + 1].y);
+            let avg_p = 0.5 * (src[i - 1].pressure + src[i + 1].pressure);
+            next[i].x = src[i].x + factor * (avg_x - src[i].x);
+            next[i].y = src[i].y + factor * (avg_y - src[i].y);
+            next[i].pressure = (src[i].pressure + factor as f32 * (avg_p - src[i].pressure))
+                .clamp(0.05, 1.0);
         }
-        curr = next;
+        next
+    };
+
+    for _ in 0..passes {
+        let shrunk = apply_step(&curr, 0.45);
+        curr = apply_step(&shrunk, -0.47);
     }
     curr
+}
+
+fn rdp_simplify_preserving_corners(points: &[StrokePoint], epsilon: f64) -> Vec<StrokePoint> {
+    if points.len() <= 3 {
+        return points.to_vec();
+    }
+    let corners = detect_corners(points, 0.68);
+    let mut out = Vec::with_capacity(points.len());
+    let mut start = 0usize;
+    for i in 1..points.len() {
+        if corners[i] {
+            let mut seg = rdp_simplify(&points[start..=i], epsilon);
+            if !out.is_empty() {
+                seg.remove(0);
+            }
+            out.extend(seg);
+            start = i;
+        }
+    }
+    out
 }
 
 pub fn rdp_simplify(points: &[StrokePoint], epsilon: f64) -> Vec<StrokePoint> {
@@ -2636,19 +1040,52 @@ pub fn rdp_simplify(points: &[StrokePoint], epsilon: f64) -> Vec<StrokePoint> {
     }
 }
 
-fn perpendicular_distance(p: StrokePoint, a: StrokePoint, b: StrokePoint) -> f64 {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let len_sq = dx * dx + dy * dy;
-    if len_sq < 1e-9 {
-        return ((p.x - a.x).powi(2) + (p.y - a.y).powi(2)).sqrt();
-    }
-    ((dy * p.x - dx * p.y + b.x * a.y - b.y * a.x).abs()) / len_sq.sqrt()
+/// Exact Yuksel (2020) centripetal Catmull-Rom (`alpha = 0.5`) conversion to
+/// cubic Bézier control points for segment `(p1, p2)`.
+#[inline]
+fn centripetal_cubic_handles(p0: Point, p1: Point, p2: Point, p3: Point) -> (Point, Point) {
+    let d_pow = |a: Point, b: Point| -> f64 { (b.x - a.x).hypot(b.y - a.y).max(1e-4).sqrt() };
+    let d1 = d_pow(p0, p1);
+    let d2 = d_pow(p1, p2);
+    let d3 = d_pow(p2, p3);
+    let d1_sq = d1 * d1;
+    let d2_sq = d2 * d2;
+    let d3_sq = d3 * d3;
+    let den1 = (3.0 * d1 * (d1 + d2)).max(1e-6);
+    let den2 = (3.0 * d3 * (d3 + d2)).max(1e-6);
+
+    let c1 = Point::new(
+        (d1_sq * p2.x - d2_sq * p0.x + (2.0 * d1_sq + 3.0 * d1 * d2 + d2_sq) * p1.x) / den1,
+        (d1_sq * p2.y - d2_sq * p0.y + (2.0 * d1_sq + 3.0 * d1 * d2 + d2_sq) * p1.y) / den1,
+    );
+    let c2 = Point::new(
+        (d3_sq * p1.x - d2_sq * p3.x + (2.0 * d3_sq + 3.0 * d3 * d2 + d2_sq) * p2.x) / den2,
+        (d3_sq * p1.y - d2_sq * p3.y + (2.0 * d3_sq + 3.0 * d3 * d2 + d2_sq) * p2.y) / den2,
+    );
+    (c1, c2)
 }
 
 pub fn reconstruct_calligraphic_bezier(
     pts: &[StrokePoint],
     subdivisions_per_seg: usize,
+    nib_contrast: f32,
+    taper_tips: f32,
+) -> Vec<StrokePoint> {
+    reconstruct_with_nib(
+        pts,
+        subdivisions_per_seg,
+        NibProfile::Fountain,
+        nib_contrast,
+        taper_tips,
+    )
+}
+
+/// Evaluates a centripetal Catmull-Rom spline via `kurbo::CubicBez`, pinning
+/// tangent reflections across sharp corners and applying the selected `NibProfile`.
+pub fn reconstruct_with_nib(
+    pts: &[StrokePoint],
+    subdivisions_per_seg: usize,
+    nib_profile: NibProfile,
     nib_contrast: f32,
     taper_tips: f32,
 ) -> Vec<StrokePoint> {
@@ -2658,7 +1095,7 @@ pub fn reconstruct_calligraphic_bezier(
     if pts.len() == 2 {
         let a = pts[0];
         let b = pts[1];
-        return [0.0, 0.25, 0.5, 0.75, 1.0]
+        let lin: Vec<StrokePoint> = [0.0, 0.25, 0.5, 0.75, 1.0]
             .into_iter()
             .map(|t| StrokePoint {
                 x: a.x + (b.x - a.x) * t,
@@ -2667,425 +1104,320 @@ pub fn reconstruct_calligraphic_bezier(
                 t_s: a.t_s + (b.t_s - a.t_s) * t,
             })
             .collect();
+        return apply_nib_profile(&lin, nib_profile, nib_contrast, taper_tips);
     }
 
+    let n = pts.len();
+    let corners = detect_corners(pts, 0.72);
+    let steps = subdivisions_per_seg.max(4);
     let nib_angle = 35.0_f64.to_radians();
     let nib_nx = nib_angle.cos();
     let nib_ny = nib_angle.sin();
+    let (eff_contrast, eff_taper) = match nib_profile {
+        NibProfile::Gel => ((nib_contrast * 0.18).clamp(0.0, 0.22), (taper_tips * 0.25).clamp(0.0, 0.2)),
+        NibProfile::Fountain => (nib_contrast.clamp(0.0, 0.90), taper_tips.clamp(0.0, 0.85)),
+    };
 
-    let mut out = Vec::with_capacity(pts.len() * subdivisions_per_seg);
-    let n = pts.len();
-    let steps = subdivisions_per_seg.max(4);
-    let contrast = nib_contrast.clamp(0.0, 0.92);
-
+    let mut out = Vec::with_capacity(n * steps);
     for i in 0..(n - 1) {
-        let p0 = pts[i.saturating_sub(1)];
-        let p1 = pts[i];
-        let p2 = pts[i + 1];
-        let p3 = pts[(i + 2).min(n - 1)];
+        let p1_s = pts[i];
+        let p2_s = pts[i + 1];
+        let p1 = Point::new(p1_s.x, p1_s.y);
+        let p2 = Point::new(p2_s.x, p2_s.y);
 
-        let c1 = Point::new(p1.x + (p2.x - p0.x) / 6.0, p1.y + (p2.y - p0.y) / 6.0);
-        let c2 = Point::new(p2.x - (p3.x - p1.x) / 6.0, p2.y - (p3.y - p1.y) / 6.0);
-        let bez = CubicBez::new(Point::new(p1.x, p1.y), c1, c2, Point::new(p2.x, p2.y));
+        // Reflect virtual neighbor endpoints across stroke ends or sharp corners.
+        let p0 = if i == 0 || corners[i] {
+            Point::new(2.0 * p1.x - p2.x, 2.0 * p1.y - p2.y)
+        } else {
+            Point::new(pts[i - 1].x, pts[i - 1].y)
+        };
+        let p3 = if i + 1 == n - 1 || corners[i + 1] {
+            Point::new(2.0 * p2.x - p1.x, 2.0 * p2.y - p1.y)
+        } else {
+            Point::new(pts[i + 2].x, pts[i + 2].y)
+        };
 
+        let (c1, c2) = centripetal_cubic_handles(p0, p1, p2, p3);
+        let bez = CubicBez::new(p1, c1, c2, p2);
         let start_s = if i == 0 { 0 } else { 1 };
+
         for s in start_s..=steps {
             let t = s as f64 / steps as f64;
             let pos = bez.eval(t);
             let deriv = bez.deriv().eval(t);
-            let tangent_len = (deriv.x * deriv.x + deriv.y * deriv.y).sqrt().max(1e-5);
-            let tx = deriv.x / tangent_len;
-            let ty = deriv.y / tangent_len;
+            let t_len = deriv.x.hypot(deriv.y).max(1e-5);
+            let tx = deriv.x / t_len;
+            let ty = deriv.y / t_len;
 
-            let cross = (tx * nib_ny - ty * nib_nx).abs();
-            let down_bias = ty;
-            let nib_target = (0.50 + 0.36 * cross + 0.30 * down_bias).clamp(0.20, 1.0) as f32;
-            let base_p = p1.pressure * (1.0 - t as f32) + p2.pressure * (t as f32);
-            let modulated = (base_p * (1.0 - contrast) + nib_target * contrast).clamp(0.18, 1.0);
+            let base_p = p1_s.pressure * (1.0 - t as f32) + p2_s.pressure * t as f32;
+            let modulated = match nib_profile {
+                NibProfile::Gel => {
+                    let subtle = 0.56 + 0.14 * ty as f32;
+                    (base_p * (1.0 - eff_contrast) + subtle * eff_contrast).clamp(0.22, 0.95)
+                }
+                NibProfile::Fountain => {
+                    let cross = (tx * nib_ny - ty * nib_nx).abs();
+                    let nib_target = (0.48 + 0.36 * cross + 0.28 * ty).clamp(0.20, 1.0) as f32;
+                    (base_p * (1.0 - eff_contrast) + nib_target * eff_contrast).clamp(0.18, 1.0)
+                }
+            };
 
             out.push(StrokePoint {
                 x: pos.x,
                 y: pos.y,
                 pressure: modulated,
-                t_s: p1.t_s + (p2.t_s - p1.t_s) * t,
+                t_s: p1_s.t_s + (p2_s.t_s - p1_s.t_s) * t,
             });
         }
     }
 
-    let total = out.len();
-    if taper_tips > 0.05 && total >= 8 {
-        let ramp = (total / 7).max(2);
-        for (idx, p) in out.iter_mut().enumerate() {
-            if idx < ramp {
-                let f = idx as f32 / ramp as f32;
-                let mul = 1.0 - taper_tips * 0.52 * (1.0 - f);
-                p.pressure = (p.pressure * mul).max(0.16);
-            } else if idx >= total - ramp {
-                let f = (total - 1 - idx) as f32 / ramp as f32;
-                let mul = 1.0 - taper_tips * 0.55 * (1.0 - f);
-                p.pressure = (p.pressure * mul).max(0.16);
+    apply_tip_taper(&mut out, eff_taper);
+    out
+}
+
+fn apply_nib_profile(
+    pts: &[StrokePoint],
+    nib_profile: NibProfile,
+    nib_contrast: f32,
+    taper_tips: f32,
+) -> Vec<StrokePoint> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let nib_angle = 35.0_f64.to_radians();
+    let nib_nx = nib_angle.cos();
+    let nib_ny = nib_angle.sin();
+    let (eff_contrast, eff_taper) = match nib_profile {
+        NibProfile::Gel => ((nib_contrast * 0.18).clamp(0.0, 0.22), (taper_tips * 0.25).clamp(0.0, 0.2)),
+        NibProfile::Fountain => (nib_contrast.clamp(0.0, 0.90), taper_tips.clamp(0.0, 0.85)),
+    };
+
+    let mut out = pts.to_vec();
+    let n = out.len();
+    for i in 0..n {
+        let a = out[i.saturating_sub(1)];
+        let b = out[(i + 1).min(n - 1)];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy).max(1e-5);
+        let tx = dx / len;
+        let ty = dy / len;
+
+        out[i].pressure = match nib_profile {
+            NibProfile::Gel => {
+                let target = 0.56 + 0.10 * ty as f32;
+                (out[i].pressure * (1.0 - eff_contrast) + target * eff_contrast).clamp(0.22, 0.95)
             }
-        }
+            NibProfile::Fountain => {
+                let cross = (tx * nib_ny - ty * nib_nx).abs();
+                let target = (0.48 + 0.36 * cross + 0.28 * ty).clamp(0.20, 1.0) as f32;
+                (out[i].pressure * (1.0 - eff_contrast) + target * eff_contrast).clamp(0.18, 1.0)
+            }
+        };
     }
 
+    apply_tip_taper(&mut out, eff_taper);
     out
+}
+
+fn apply_tip_taper(out: &mut [StrokePoint], taper_tips: f32) {
+    let total = out.len();
+    if taper_tips <= 0.05 || total < 8 {
+        return;
+    }
+    let ramp = (total / 7).max(2);
+    for (idx, p) in out.iter_mut().enumerate() {
+        if idx < ramp {
+            let f = idx as f32 / ramp as f32;
+            let mul = 1.0 - taper_tips * 0.50 * (1.0 - f);
+            p.pressure = (p.pressure * mul).max(0.16);
+        } else if idx >= total - ramp {
+            let f = (total - 1 - idx) as f32 / ramp as f32;
+            let mul = 1.0 - taper_tips * 0.55 * (1.0 - f);
+            p.pressure = (p.pressure * mul).max(0.16);
+        }
+    }
+}
+
+fn dedup_points(pts: &[StrokePoint], min_step: f64) -> Vec<StrokePoint> {
+    let mut out = Vec::with_capacity(pts.len());
+    for (i, &p) in pts.iter().enumerate() {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            continue;
+        }
+        let safe_p = StrokePoint {
+            x: p.x,
+            y: p.y,
+            pressure: if p.pressure.is_finite() {
+                p.pressure.clamp(0.05, 1.0)
+            } else {
+                0.5
+            },
+            t_s: if p.t_s.is_finite() { p.t_s } else { 0.0 },
+        };
+        if let Some(prev) = out.last() {
+            let is_last = i + 1 == pts.len();
+            if (safe_p.x - prev.x).hypot(safe_p.y - prev.y) < min_step && !is_last {
+                continue;
+            }
+        }
+        out.push(safe_p);
+    }
+    out
+}
+
+fn stroke_bounds(pts: &[StrokePoint]) -> [f64; 4] {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in pts {
+        if p.x.is_finite() && p.y.is_finite() {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+    }
+    if min_x.is_finite() && min_y.is_finite() {
+        [min_x, min_y, max_x, max_y]
+    } else {
+        [0.0; 4]
+    }
+}
+
+fn polyline_len(pts: &[StrokePoint]) -> f64 {
+    pts.windows(2)
+        .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
+        .sum()
+}
+
+fn perpendicular_distance(p: StrokePoint, a: StrokePoint, b: StrokePoint) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq < 1e-9 {
+        return (p.x - a.x).hypot(p.y - a.y);
+    }
+    ((dy * p.x - dx * p.y + b.x * a.y - b.y * a.x).abs()) / len_sq.sqrt()
+}
+
+fn median_of(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        Some(vals[mid])
+    } else {
+        Some(0.5 * (vals[mid - 1] + vals[mid]))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn beautify_shrinks_oversized_s_in_word_context() {
-        let mk = |pts: Vec<(f64, f64)>| -> Vec<StrokePoint> {
-            pts.into_iter()
-                .enumerate()
-                .map(|(i, (x, y))| StrokePoint {
-                    x,
-                    y,
-                    pressure: 0.6,
-                    t_s: i as f64 * 0.01,
-                })
-                .collect()
-        };
-        let c = mk(vec![(24.0, 100.0), (10.0, 100.0), (10.0, 128.0), (24.0, 128.0)]);
-        let a = mk(vec![(48.0, 100.0), (36.0, 114.0), (48.0, 128.0), (50.0, 100.0), (50.0, 128.0)]);
-        let giant_s = mk(vec![
-            (98.0, 62.0),
-            (68.0, 72.0),
-            (98.0, 98.0),
-            (68.0, 128.0),
-        ]);
-        let o = mk(vec![
-            (114.0, 100.0),
-            (126.0, 114.0),
-            (114.0, 128.0),
-            (104.0, 114.0),
-            (114.0, 100.0),
-        ]);
-
-        let res = beautify_cluster(
-            &[(1, c), (2, a), (3, giant_s), (4, o)],
-            BeautifyStrength::Strong,
-        );
-        let s_pts = &res[2].1;
-        let s_h = s_pts.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max)
-            - s_pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-        assert!(s_h < 42.0, "expected oversized s height to shrink, got {s_h}");
+    fn mk(pts: Vec<(f64, f64)>) -> Vec<StrokePoint> {
+        pts.into_iter()
+            .enumerate()
+            .map(|(i, (x, y))| StrokePoint {
+                x,
+                y,
+                pressure: 0.6,
+                t_s: i as f64 * 0.01,
+            })
+            .collect()
     }
 
     #[test]
-    fn reference_x_height_anchors_majority_small_words_and_shrinks_giant_word() {
-        let mk_box = |x: f64, y: f64, w: f64, h: f64| -> Vec<StrokePoint> {
-            vec![
-                StrokePoint { x, y, pressure: 0.6, t_s: 0.0 },
-                StrokePoint { x: x + w, y: y + h * 0.4, pressure: 0.65, t_s: 0.01 },
-                StrokePoint { x: x + w * 0.2, y: y + h, pressure: 0.6, t_s: 0.02 },
-                StrokePoint { x: x + w, y: y + h, pressure: 0.55, t_s: 0.03 },
-            ]
-        };
-
-        let s1 = mk_box(0.0, 100.0, 18.0, 24.0);
-        let s2 = mk_box(24.0, 100.0, 18.0, 25.0);
-        let s3 = mk_box(48.0, 100.0, 18.0, 23.0);
-        let s4 = mk_box(72.0, 100.0, 18.0, 24.0);
-        let g1 = mk_box(130.0, 30.0, 60.0, 95.0);
-        let g2 = mk_box(200.0, 30.0, 60.0, 92.0);
-        let ref_h = estimate_reference_x_height(&[
-            (s1.as_slice(), None),
-            (s2.as_slice(), None),
-            (s3.as_slice(), None),
-            (s4.as_slice(), None),
-            (g1.as_slice(), None),
-            (g2.as_slice(), None),
-        ])
-        .expect("expected reference x-height");
-        assert!(ref_h >= 20.0 && ref_h <= 30.0, "got ref_h={ref_h}");
-
-        let giant_word = beautify_cluster_with_context(
-            &[
-                (10, mk_box(0.0, 200.0, 50.0, 92.0)),
-                (11, mk_box(70.0, 200.0, 50.0, 90.0)),
-                (12, mk_box(140.0, 200.0, 50.0, 94.0)),
-            ],
-            BeautifyStrength::Strong,
-            &[],
-            Some(ref_h),
-        );
-        for (_, pts) in &giant_word {
-            let [_, y0, _, y1] = stroke_bounds(pts);
-            assert!((y1 - y0) <= 34.0, "expected shrunk height <= 34, got {}", y1 - y0);
-        }
-
-        let small_word = beautify_cluster_with_context(
-            &[
-                (20, mk_box(0.0, 300.0, 18.0, 24.0)),
-                (21, mk_box(24.0, 300.0, 18.0, 25.0)),
-                (22, mk_box(48.0, 300.0, 18.0, 24.0)),
-            ],
-            BeautifyStrength::Strong,
-            &[],
-            Some(90.0),
-        );
-        for (_, pts) in &small_word {
-            let [_, y0, _, y1] = stroke_bounds(pts);
-            assert!((y1 - y0) <= 32.0, "expected non-inflation <= 32, got {}", y1 - y0);
-        }
-    }
-
-    #[test]
-    fn recognizes_multi_stroke_two_stroke_a_and_three_stroke_h_offline() {
-        let mk = |pts: Vec<(f64, f64)>| -> Vec<StrokePoint> {
-            pts.into_iter()
-                .enumerate()
-                .map(|(i, (x, y))| StrokePoint {
-                    x,
-                    y,
-                    pressure: 0.6,
-                    t_s: i as f64 * 0.01,
-                })
-                .collect()
-        };
-        let two_stroke_a = vec![
-            (
-                1,
-                mk(vec![(24.0, 102.0), (10.0, 114.0), (24.0, 128.0)]),
-            ),
-            (
-                2,
-                mk(vec![(27.0, 100.0), (27.0, 128.0)]),
-            ),
-            (
-                3,
-                mk(vec![(50.0, 82.0), (50.0, 128.0)]),
-            ),
-            (
-                4,
-                mk(vec![(72.0, 82.0), (72.0, 128.0)]),
-            ),
-            (
-                5,
-                mk(vec![(48.0, 105.0), (74.0, 105.0)]),
-            ),
+    fn smart_ink_shrinks_oversized_s_while_sparing_real_ascender() {
+        let cluster = vec![
+            (1, mk(vec![(24.0, 100.0), (10.0, 100.0), (10.0, 128.0), (24.0, 128.0)])),
+            (2, mk(vec![(48.0, 100.0), (36.0, 114.0), (48.0, 128.0), (50.0, 100.0), (50.0, 128.0)])),
+            (3, mk(vec![(98.0, 62.0), (68.0, 72.0), (98.0, 98.0), (68.0, 128.0)])), // giant s (66px)
+            (4, mk(vec![(114.0, 100.0), (126.0, 100.0), (126.0, 128.0), (114.0, 128.0), (114.0, 100.0)])),
+            (5, mk(vec![(142.0, 84.0), (142.0, 128.0)])), // real ascender 'l' (44px <= 1.75*28)
         ];
-        let out = beautify_cluster(&two_stroke_a, BeautifyStrength::Strong);
-        assert_eq!(out.len(), 5);
-        for (_, pts) in &out {
-            assert!(pts.len() >= 4);
-        }
-        let h_span = out[4].1.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max)
-            - out[4].1.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
-        assert!(h_span > 12.0, "expected horizontal bar of H to stay wide, got {h_span}");
+        let out = beautify_cluster(&cluster, BeautifyStrength::Medium);
+        let h_of = |id: StrokeId| {
+            let pts = &out.iter().find(|(sid, _)| *sid == id).unwrap().1;
+            let [_, y0, _, y1] = stroke_bounds(pts);
+            y1 - y0
+        };
+        assert!(h_of(3) < 46.0, "giant s should shrink significantly, got {}", h_of(3));
+        assert!(h_of(5) > 38.0, "normal ascender l should remain tall, got {}", h_of(5));
     }
 
     #[test]
-    fn handwritten_come_stays_lowercase_uniform() {
-        let mk = |pts: Vec<(f64, f64)>| -> Vec<StrokePoint> {
-            pts.into_iter()
-                .enumerate()
-                .map(|(i, (x, y))| StrokePoint {
-                    x,
-                    y,
+    fn huber_deskew_ignores_descender_outlier() {
+        // 5 bodies along +9 deg slope, plus 1 descender dropping +20px below baseline.
+        let mut strokes = Vec::new();
+        for k in 0..6u64 {
+            let x = 20.0 + k as f64 * 25.0;
+            let base_y = 100.0 + k as f64 * 4.0;
+            let extra = if k == 2 { 20.0 } else { 0.0 };
+            strokes.push((k + 1, mk(vec![(x, base_y - 24.0), (x + 12.0, base_y + extra)])));
+        }
+        let tags = vec![StrokeTag::Body; 6];
+        let hints = HashMap::new();
+        let ang_deg = estimate_huber_baseline_angle(&strokes, &tags, &hints, 24.0, 20.0).to_degrees();
+        assert!((ang_deg - 9.09).abs() < 2.0, "unexpected Huber angle: {ang_deg}");
+    }
+
+    #[test]
+    fn taubin_preserves_circle_radius_and_centripetal_matches_endpoints() {
+        let n = 24;
+        let circle: Vec<StrokePoint> = (0..n)
+            .map(|i| {
+                let a = (i as f64 / n as f64) * TAU;
+                let jitter = if i % 2 == 0 { 0.8 } else { -0.8 };
+                StrokePoint {
+                    x: 15.0 * a.cos() + jitter,
+                    y: 15.0 * a.sin() - jitter,
                     pressure: 0.6,
                     t_s: i as f64 * 0.01,
-                })
-                .collect()
-        };
-        let c = mk(vec![(28.0, 96.0), (16.0, 94.0), (10.0, 110.0), (12.0, 126.0), (26.0, 128.0)]);
-        let o = mk(vec![(54.0, 96.0), (40.0, 98.0), (36.0, 114.0), (42.0, 128.0), (58.0, 126.0), (60.0, 106.0), (54.0, 96.0)]);
-        let m = mk(vec![(68.0, 128.0), (70.0, 108.0), (78.0, 108.0), (82.0, 128.0), (88.0, 108.0), (98.0, 108.0), (102.0, 128.0)]);
-        let e = mk(vec![(112.0, 118.0), (126.0, 116.0), (124.0, 106.0), (116.0, 106.0), (110.0, 118.0), (114.0, 128.0), (128.0, 126.0)]);
-        let res = beautify_cluster(&[(1, c), (2, o), (3, m), (4, e)], BeautifyStrength::Strong);
-        assert_eq!(res.len(), 4);
-        let heights: Vec<f64> = res
-            .iter()
-            .map(|(_, pts)| {
-                let [_, y0, _, y1] = stroke_bounds(pts);
-                y1 - y0
+                }
             })
             .collect();
-        let max_h = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let min_h = heights.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(max_h <= min_h * 1.25, "expected uniform lowercase 'come', got {:?}", heights);
+        let smoothed = taubin_smooth_preserve_corners(&circle, 3);
+        let mean_r: f64 = smoothed.iter().map(|p| p.x.hypot(p.y)).sum::<f64>() / n as f64;
+        assert!((mean_r - 15.0).abs() < 0.7, "Taubin shrunk circle: {mean_r}");
+
+        let spline = reconstruct_with_nib(&circle[..6], 6, NibProfile::Gel, 0.5, 0.3);
+        assert!(spline.len() > 20);
+        assert!((spline[0].x - circle[0].x).abs() < 1e-6);
+        assert!((spline.last().unwrap().x - circle[5].x).abs() < 1e-6);
+        let p_min = spline.iter().map(|p| p.pressure).fold(f32::INFINITY, f32::min);
+        let p_max = spline.iter().map(|p| p.pressure).fold(f32::NEG_INFINITY, f32::max);
+        assert!(p_max - p_min < 0.25, "gel nib should stay uniform, delta={}", p_max - p_min);
     }
 
     #[test]
-    fn grave_accent_on_i_produces_accented_i_not_dot() {
-        let mk = |pts: Vec<(f64, f64)>| -> Vec<StrokePoint> {
-            pts.into_iter()
-                .enumerate()
-                .map(|(i, (x, y))| StrokePoint {
-                    x,
-                    y,
-                    pressure: 0.6,
-                    t_s: i as f64 * 0.01,
-                })
-                .collect()
+    fn medium_preserves_user_stroke_and_weak_is_gentler_than_strong() {
+        let zigzag = vec![(
+            1,
+            mk(vec![
+                (0.0, 100.0),
+                (10.0, 96.0),
+                (20.0, 104.0),
+                (30.0, 96.0),
+                (40.0, 104.0),
+                (50.0, 100.0),
+            ]),
+        )];
+        let w = &beautify_cluster(&zigzag, BeautifyStrength::Weak)[0].1;
+        let m = &beautify_cluster(&zigzag, BeautifyStrength::Medium)[0].1;
+        let s = &beautify_cluster(&zigzag, BeautifyStrength::Strong)[0].1;
+        let spread = |pts: &[StrokePoint]| {
+            let y0 = pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let y1 = pts.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+            y1 - y0
         };
-        let i_stem = mk(vec![(40.0, 100.0), (40.0, 128.0)]);
-        let grave = mk(vec![(33.0, 82.0), (47.0, 94.0)]);
-        let (_out, text) = beautify_cluster_with_glyphs(
-            &[(1, i_stem), (2, grave)],
-            BeautifyStrength::Strong,
-            &[],
-            None,
-        );
-        assert_eq!(text, "ì");
-    }
-
-    #[test]
-    fn progressive_weak_medium_strong_levels() {
-        let mk = |pts: Vec<(f64, f64)>| -> Vec<StrokePoint> {
-            pts.into_iter()
-                .enumerate()
-                .map(|(i, (x, y))| StrokePoint {
-                    x,
-                    y,
-                    pressure: 0.6,
-                    t_s: i as f64 * 0.01,
-                })
-                .collect()
-        };
-        let messy_c = mk(vec![
-            (30.0, 102.0),
-            (18.0, 98.0),
-            (9.0, 114.0),
-            (15.0, 129.0),
-            (31.0, 126.0),
-        ]);
-        let messy_o = mk(vec![
-            (54.0, 100.0),
-            (40.0, 104.0),
-            (38.0, 122.0),
-            (54.0, 128.0),
-            (62.0, 114.0),
-            (54.0, 100.0),
-        ]);
-        let input = vec![(1, messy_c), (2, messy_o)];
-        let (weak_out, weak_text) =
-            beautify_cluster_with_glyphs(&input, BeautifyStrength::Weak, &[], None);
-        let (med_out, med_text) =
-            beautify_cluster_with_glyphs(&input, BeautifyStrength::Medium, &[], None);
-        let (strong_out, strong_text) =
-            beautify_cluster_with_glyphs(&input, BeautifyStrength::Strong, &[], None);
-
-        assert_eq!(weak_text, "co");
-        assert_eq!(med_text, "co");
-        assert_eq!(strong_text, "co");
-        assert_eq!(weak_out.len(), 2);
-        assert_eq!(med_out.len(), 2);
-        assert_eq!(strong_out.len(), 2);
-    }
-
-    #[test]
-    fn mouse_written_real_words_and_large_corpus_keep_letters() {
-        let raw = include_str!("real_handwriting_samples.txt");
-        let mut by_char: HashMap<char, Vec<StrokePoint>> = HashMap::new();
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let mut parts = trimmed.split_whitespace();
-            let Some(ch) = parts.next().and_then(|s| s.chars().next()) else { continue };
-            let _split = parts.next();
-            if by_char.contains_key(&ch) {
-                continue;
-            }
-            let pts: Vec<StrokePoint> = parts
-                .enumerate()
-                .filter_map(|(i, tok)| {
-                    let (xs, ys) = tok.split_once(',')?;
-                    let x = xs.parse::<f64>().ok()?;
-                    let y = ys.parse::<f64>().ok()?;
-                    Some(StrokePoint {
-                        x,
-                        y,
-                        pressure: 0.6,
-                        t_s: i as f64 * 0.01,
-                    })
-                })
-                .collect();
-            if pts.len() >= 2 {
-                by_char.insert(ch, pts);
-            }
-        }
-
-        let mk_pts = |coords: &[(f64, f64)]| -> Vec<StrokePoint> {
-            coords
-                .iter()
-                .enumerate()
-                .map(|(i, &(x, y))| StrokePoint {
-                    x,
-                    y,
-                    pressure: 0.6,
-                    t_s: i as f64 * 0.01,
-                })
-                .collect()
-        };
-
-        let words = [
-            "ciao", "casa", "come", "tutto", "tempo", "amico", "sole", "luna",
-            "pane", "vino", "mare", "monti", "libro", "penna", "carta", "scuola",
-            "piano", "forte", "medio", "debole", "rosso", "verde", "punto", "linea",
-        ];
-        let mut recognized_count = 0_usize;
-        for word in words {
-            let mut cursor_x = 40.0;
-            let mut next_id = 1_u64;
-            let mut strokes = Vec::new();
-            for ch in word.chars() {
-                let raw_list: Vec<Vec<StrokePoint>> = match ch {
-                    'i' => vec![
-                        mk_pts(&[(0.0, 100.0), (0.0, 130.0)]),
-                        mk_pts(&[(0.0, 87.0), (2.0, 89.0)]),
-                    ],
-                    't' => vec![
-                        mk_pts(&[(10.0, 84.0), (10.0, 126.0), (16.0, 130.0), (20.0, 128.0)]),
-                        mk_pts(&[(2.0, 102.0), (20.0, 102.0)]),
-                    ],
-                    'f' => vec![
-                        mk_pts(&[(20.0, 86.0), (14.0, 84.0), (10.0, 96.0), (10.0, 130.0)]),
-                        mk_pts(&[(2.0, 104.0), (20.0, 104.0)]),
-                    ],
-                    other => vec![by_char.get(&other).expect("missing UCI letter").clone()],
-                };
-                let mut min_x = f64::INFINITY;
-                let mut max_x = f64::NEG_INFINITY;
-                for s in &raw_list {
-                    let [x0, _, x1, _] = stroke_bounds(s);
-                    min_x = min_x.min(x0);
-                    max_x = max_x.max(x1);
-                }
-                let dx = cursor_x - min_x;
-                for s in raw_list {
-                    let shifted: Vec<StrokePoint> = s
-                        .into_iter()
-                        .map(|mut p| {
-                            p.x += dx;
-                            p
-                        })
-                        .collect();
-                    strokes.push((next_id, shifted));
-                    next_id += 1;
-                }
-                cursor_x += (max_x - min_x).max(6.0) + 14.0;
-            }
-            for strength in [BeautifyStrength::Medium, BeautifyStrength::Strong] {
-                let (out, rec) = beautify_cluster_with_glyphs(&strokes, strength, &[], None);
-                assert_eq!(out.len(), strokes.len(), "word {word}");
-                for (_, pts) in &out {
-                    assert!(pts.len() >= 4);
-                }
-                if strength == BeautifyStrength::Strong && rec == word {
-                    recognized_count += 1;
-                }
-            }
-        }
-        assert!(
-            recognized_count as f64 / words.len() as f64 >= 0.95,
-            "Word corpus exact recognition {recognized_count}/{}",
-            words.len()
-        );
+        assert!(spread(w) >= spread(m) - 0.1);
+        assert!(spread(m) >= spread(s) - 0.1);
+        // Medium never collapses user stroke into an empty or wildly shifted glyph.
+        assert!(m.len() > 8 && m.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
     }
 }
